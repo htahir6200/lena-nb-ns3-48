@@ -1,0 +1,47 @@
+# Root ignore — GitHub holds only ns-3-dev-ns-3.48 source
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*~
+
+# Local tooling / binaries
+.tools/
+cmake/
+ns3-lena-redcap/
+_redcap_setup/
+_empty_git_template/
+
+# Large reference corpora — local only
+_refs/
+
+# Older / duplicate trees
+ns3-lena-nb/
+ns3-lena-nb-sim/
+ns3-lena-nb-sim48/
+
+# Project docs & campaign outputs — local only
+docs/
+results/
+
+# Build & sim artifacts
+**/build/
+**/cmake-cache/
+**/cmake-build-*/
+**/.lock-ns3_*
+**/testpy-output/
+ns-3-dev-ns-3.48/logs/
+logs/
+*.o
+*.pyc
+*.pcap
+*.tr
+ns-3-dev-ns-3.48/**/*.log
+
+# Secrets / env
+.env
+.env.*
+credentials.json
+**/hosts.yml
