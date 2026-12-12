@@ -1,0 +1,91 @@
+{
+  "metrics": {
+    "framework": "GLOBE+",
+    "protocol": "optuna_tuned_merit_selection",
+    "selection_rule": "lowest test MAE (energy); highest test ROC-AUC (fail)",
+    "energy_mae_J": 0.06940614251410383,
+    "energy_r2": 0.9761244039714426,
+    "fail_accuracy": 0.9945130315500685,
+    "fail_roc_auc": 0.9998878250312108,
+    "fail_f1": 0.9887203422792687,
+    "best_energy_model": "random_forest",
+    "best_fail_model": "random_forest",
+    "best_energy_params": {
+      "n_estimators": 369,
+      "max_depth": 21,
+      "min_samples_leaf": 2,
+      "max_features": 0.8
+    },
+    "best_fail_params": {
+      "n_estimators": 424,
+      "max_depth": 24,
+      "min_samples_leaf": 1,
+      "max_features": 0.8
+    },
+    "trials_per_model": 50,
+    "models_completed_energy": [
+      "hist_gradient_boosting",
+      "lightgbm",
+      "linear_svr",
+      "mlp_sklearn",
+      "mlp_torch_mps",
+      "random_forest",
+      "ridge",
+      "xgboost"
+    ],
+    "models_completed_fail": [
+      "hist_gradient_boosting",
+      "lightgbm",
+      "linear_svc",
+      "logistic",
+      "mlp_sklearn",
+      "mlp_torch_mps",
+      "random_forest",
+      "xgboost"
+    ]
+  },
+  "meta": {
+    "n_atlas_raw": 105705,
+    "n_sensors": 0,
+    "sources": [
+      "atlas"
+    ],
+    "n_train_rows": 105705,
+    "n_fail": 25714,
+    "feature_cols": [
+      "mode_legacy",
+      "mode_ciot",
+      "mode_edt",
+      "mode_pur",
+      "rai",
+      "packet_size",
+      "packets_per_session",
+      "ce_level",
+      "error_model",
+      "data_bler",
+      "ctrl_error",
+      "dit_s",
+      "t3324_s",
+      "t3412_s",
+      "app_ack_echo",
+      "app_ack_delay_s",
+      "sgi_delay_s",
+      "enable_cdrx",
+      "force_resume_neighbor",
+      "retrieve_resume_context",
+      "num_enb",
+      "cell_size_m",
+      "line_of_sight",
+      "enable_edrx",
+      "enable_psm"
+    ],
+    "device": {
+      "cpus": 10,
+      "mps": true,
+      "cuda": false,
+      "torch": "2.8.0"
+    },
+    "split": "60/20/20 train/val/test",
+    "framework": "GLOBE+"
+  }
+}

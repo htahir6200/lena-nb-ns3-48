@@ -1,0 +1,10 @@
+Training rows after filter: 105705
+Atlas raw rows (pre-filter): 105705
+Sensors fallback rows used: 0
+Sources: atlas (smoke, ofat, stress, ofatx, fact, lhs)
+
+GLOBE+ Optuna bake-off (T=50 trials/model, 60/20/20 split):
+  Energy winner: Random Forest  — test MAE 0.0694 J, R² 0.976
+  Fail winner:   Random Forest  — test ROC-AUC 0.99989, F1 0.989
+  Protocol: merit-based models + Optuna (min MAE / max AUC); deploy by held-out test.
+  Details: artifacts/tuned_*.csv · metrics.json
