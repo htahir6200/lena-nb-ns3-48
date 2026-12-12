@@ -64,6 +64,10 @@ public:
    * \return the object TypeId
    */
   static TypeId GetTypeId ();
+  /**
+   * P6.4: move parked CCM resume maps to a peer eNB CCM.
+   */
+  void TransferParkedResume (uint64_t resumeId, Ptr<NoOpComponentCarrierManager> dst);
 
 protected:
   // Inherited methods

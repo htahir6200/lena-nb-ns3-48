@@ -33,6 +33,7 @@
 #include <ns3/build-profile.h>
 #include <ns3/boolean.h>
 #include <ns3/uinteger.h>
+#include <ns3/integer.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -42,6 +43,7 @@
 #include "lte-radio-bearer-tag.h"
 #include "nb-iot-data-volume-and-power-headroom-tag.h"
 #include "nb-iot-buffer-status-report-tag.h"
+#include "nb-iot-rai-tag.h"
 #include <ns3/ff-mac-common.h>
 #include <ns3/lte-control-messages.h>
 #include <ns3/simulator.h>
@@ -358,6 +360,18 @@ LteUeMac::GetTypeId (void)
                          TimeValue (MilliSeconds (8)),
                          MakeTimeAccessor (&LteUeMac::m_poListenDuration),
                          MakeTimeChecker (MilliSeconds (1), MilliSeconds (40960)))
+          .AddAttribute ("EnableAsRai",
+                         "AS release assistance (TS 36.321 Rel-14): send a zero BSR with the "
+                         "PDU that empties the last DRB buffer.",
+                         BooleanValue (false),
+                         MakeBooleanAccessor (&LteUeMac::m_enableAsRai),
+                         MakeBooleanChecker ())
+          .AddAttribute ("ForcedCeLevel",
+                         "Force NPRACH coverage enhancement level: -1=auto from RSRP, "
+                         "0/1/2=force CE0/CE1/CE2 (ignores RSRP thresholds).",
+                         IntegerValue (-1),
+                         MakeIntegerAccessor (&LteUeMac::m_forcedCeLevel),
+                         MakeIntegerChecker<int8_t> (-1, 2))
           .AddTraceSource ("RaResponseTimeout", "trace fired upon RA response timeout",
                            MakeTraceSourceAccessor (&LteUeMac::m_raResponseTimeoutTrace),
                            "ns3::LteUeMac::RaResponseTimeoutTracedCallback")
@@ -382,6 +396,8 @@ LteUeMac::LteUeMac ()
       m_enablePoListen (true),
       m_pagingCycle (MilliSeconds (2560)),
       m_poListenDuration (MilliSeconds (8)),
+      m_forcedCeLevel (-1),
+      m_enableAsRai (false),
       m_edrxPoActive (false),
       m_poListenCount (0),
       m_purRnti (0),
@@ -406,6 +422,11 @@ LteUeMac::LteUeMac ()
   m_componentCarrierId = 0;
   m_nextIsMsg5 = false;
   m_mac_logging = false;
+  // The CE level is otherwise only written when random access selects it; a UE that
+  // logs or transmits (e.g. PUR) before its first access must not read it uninitialised.
+  m_CeLevel.coverageEnhancementLevel = NbIotRrcSap::NprachParametersNb::CoverageEnhancementLevel::zero;
+  m_CeLevelRapRetries.coverageEnhancementLevel =
+      NbIotRrcSap::NprachParametersNb::CoverageEnhancementLevel::zero;
 }
 
 LteUeMac::~LteUeMac ()
@@ -511,8 +532,18 @@ LteUeMac::DoTransmitPdu (LteMacSapProvider::TransmitPduParameters params)
   }
   else{
 
+    NbIotLastDrbPduTag lastTag;
+    const bool lastDrbPdu = params.pdu->RemovePacketTag (lastTag);
     bsr = GetBufferSizeComplete();
-    if(bsr > 0){
+    if (m_enableAsRai && lastDrbPdu)
+      {
+        // Zero BSR = AS RAI: nothing further to send (the MAC view of the buffer is stale
+        // because RLC reports after TransmitPdu, so the RLC marker decides).
+        bsrTag.SetBufferStatusReportIndex (0);
+        params.pdu->AddPacketTag (bsrTag);
+        LogMessage ("AsRaiZeroBsr");
+      }
+    else if(bsr > 0){
 
       bsrTag.SetBufferStatusReportIndex(BufferSizeLevelBsr::BufferSize2BsrId (bsr));
       params.pdu->AddPacketTag(bsrTag);
@@ -1052,38 +1083,58 @@ LteUeMac::DoStartRandomAccessProcedureNb (bool edt)
   m_preambleTransmissionCounter = 0;
   m_preambleTransmissionCounterCe = 0;
   m_edt = edt;
+  // Leaving idle: stop the paging-occasion schedule.
+  StopEdrxPoListen ();
   // Check CE Level
   double rsrp = m_uePhySapProvider->GetRSRP ();
   //NS_BUILD_DEBUG (std::cout << "RSRP: " << rsrp << "dBm" << std::endl);
 
   NbIotRrcSap::NprachParametersNbR14 tmp; // needed if EDT is enabled
 
-  if (rsrp <= m_radioResourceConfig.nprachConfig.rsrpThresholdsPrachInfoList.ce2_lowerbound)
+  int cePick = -1;
+  if (m_forcedCeLevel >= 0 && m_forcedCeLevel <= 2)
     {
-      // CE2
-      m_CeLevel = m_radioResourceConfig.nprachConfig.nprachParametersList.nprachParametersNb2;
-      m_rachConfigCe = m_radioResourceConfig.rachConfigCommon.rachInfoList.rachInfo3;
-      if(m_edt){
-        tmp = m_radioResourceConfig.nprachConfigR15.nprachParameterListEdt.nprachParametersNb2;
-      }
+      cePick = m_forcedCeLevel;
+    }
+  else if (rsrp <= m_radioResourceConfig.nprachConfig.rsrpThresholdsPrachInfoList.ce2_lowerbound)
+    {
+      cePick = 2;
     }
   else if (rsrp <= m_radioResourceConfig.nprachConfig.rsrpThresholdsPrachInfoList.ce1_lowerbound)
     {
-      // CE1
+      cePick = 1;
+    }
+  else
+    {
+      cePick = 0;
+    }
+
+  if (cePick == 2)
+    {
+      m_CeLevel = m_radioResourceConfig.nprachConfig.nprachParametersList.nprachParametersNb2;
+      m_rachConfigCe = m_radioResourceConfig.rachConfigCommon.rachInfoList.rachInfo3;
+      if (m_edt)
+        {
+          tmp = m_radioResourceConfig.nprachConfigR15.nprachParameterListEdt.nprachParametersNb2;
+        }
+    }
+  else if (cePick == 1)
+    {
       m_CeLevel = m_radioResourceConfig.nprachConfig.nprachParametersList.nprachParametersNb1;
       m_rachConfigCe = m_radioResourceConfig.rachConfigCommon.rachInfoList.rachInfo2;
-      if(m_edt){
-        tmp = m_radioResourceConfig.nprachConfigR15.nprachParameterListEdt.nprachParametersNb1;
-      }
+      if (m_edt)
+        {
+          tmp = m_radioResourceConfig.nprachConfigR15.nprachParameterListEdt.nprachParametersNb1;
+        }
     }
-  else if (rsrp > m_radioResourceConfig.nprachConfig.rsrpThresholdsPrachInfoList.ce1_lowerbound)
+  else
     {
-      // CE0
       m_CeLevel = m_radioResourceConfig.nprachConfig.nprachParametersList.nprachParametersNb0;
       m_rachConfigCe = m_radioResourceConfig.rachConfigCommon.rachInfoList.rachInfo1;
-      if(m_edt){
-        tmp = m_radioResourceConfig.nprachConfigR15.nprachParameterListEdt.nprachParametersNb0;
-      }
+      if (m_edt)
+        {
+          tmp = m_radioResourceConfig.nprachConfigR15.nprachParameterListEdt.nprachParametersNb0;
+        }
     }
 
   if(m_edt){
@@ -1217,8 +1268,8 @@ LteUeMac::DoReceivePhyPdu (Ptr<Packet> p)
               uint32_t currentsubframe = 10 * (m_frameNo - 1) + (m_subframeNo - 1);
               uint32_t subframestowait = m_nextPossibleHarqOpportunity[0].second.back() - currentsubframe;
               Simulator::Schedule (MilliSeconds (subframestowait),
-                                   &LteUePhySapProvider::SendHarqAckResponse, m_uePhySapProvider,
-                                   true);
+                                   &LteUePhySapProvider::SendHarqAckResponseForRnti,
+                                   m_uePhySapProvider, true, m_rnti);
               m_nextPossibleHarqOpportunity.clear();
             }
         }
@@ -1537,6 +1588,14 @@ LteUeMac::DoReceiveLteControlMessage (Ptr<LteControlMessage> msg)
           // New transmission -> empty pkt buffer queue (for deleting eventual pkts not acked )
           Ptr<PacketBurst> pb = CreateObject<PacketBurst> ();
           m_miUlHarqProcessesPacket.at (0) = pb;
+          // A Msg5 announced after Msg3 (EDT answered with RRCConnectionSetup) is still
+          // pending here: this grant is that Msg5, so keep user data out of it (the eNB
+          // has no DRB for the UE yet) exactly as for a Msg5 announced in Msg3.
+          if (m_msg5Buffer > 0)
+            {
+              m_msg5Buffer = 0;
+              m_nextIsMsg5 = true;
+            }
           // Retrieve data from RLC
           std::map<uint8_t, LteMacSapProvider::ReportBufferStatusParameters>::iterator itBsr;
           std::vector<uint8_t> activeLcs;
@@ -1953,20 +2012,6 @@ LteUeMac::DoSubframeIndication (uint32_t frameNo, uint32_t subframeNo)
   m_subframeNo = subframeNo;
   //RefreshHarqProcessesPacketBuffer ();
   //
-  if(m_edrx && GetBufferSizeComplete() == 0 && !m_transmissionScheduled){
-    m_listenToSearchSpaces = false;
-    m_cmacSapUser->NotifyEnergyState(NbiotEnergyModel::PowerState::RRC_SUSPENDED_EDRX);
-    m_edrx = false;
-    // P2.1: duty-cycle PO listen while eDRX (TS 36.304-inspired; no PCCH decode)
-    StartEdrxPoListen ();
-  }
-  if(m_psm && GetBufferSizeComplete() == 0 && !m_transmissionScheduled){
-    m_listenToSearchSpaces = false;
-    // PSM: not reachable for paging — cancel any eDRX PO schedule (TS 24.301 / 36.304)
-    StopEdrxPoListen ();
-    m_cmacSapUser->NotifyEnergyState(NbiotEnergyModel::PowerState::RRC_SUSPENDED_PSM);
-    m_psm = false;
-  }
   if(m_listenToSearchSpaces){
     // Energy Model Start Receiving on my SearchSpaceBegin
     uint32_t searchSpacePeriodicity = NbIotRrcSap::ConvertNpdcchNumRepetitionsRa2int (m_CeLevel) *
@@ -2023,12 +2068,23 @@ LteUeMac::AssignStreams (int64_t stream)
 }
 void 
 LteUeMac::DoNotifyEdrx(){
-  m_edrx = true;
+  // Idle: stop connected-mode search-space accounting. The RRC sets the energy state
+  // (RRC_SUSPENDED_EDRX) itself; it is not deferred to a subframe tick, which the
+  // sparse PHY clock pauses (a deferred flag fired stale on the next wake-up).
+  m_listenToSearchSpaces = false;
+  m_inSearchSpace = false;
+  // Duty-cycle PO listening while in eDRX / idle DRX (TS 36.304-inspired; no PCCH
+  // decode). Armed here, not on the next subframe tick: with the sparse PHY clock
+  // the 1 ms ticks are paused while the UE sleeps.
+  StartEdrxPoListen ();
 }
 
 void 
 LteUeMac::DoNotifyPsm(){
-  m_psm = true;
+  m_listenToSearchSpaces = false;
+  m_inSearchSpace = false;
+  // PSM: not reachable for paging, cancel any PO schedule (TS 24.301 / 36.304).
+  StopEdrxPoListen ();
 }
 
 uint32_t
@@ -2115,6 +2171,21 @@ LteUeMac::HandlePoListenEnd ()
 
 NbIotRrcSap::NprachParametersNb::CoverageEnhancementLevel 
 LteUeMac::DoGetCoverageEnhancementLevel(){
+  // A forced CE level holds for every access, including PUR, which skips random access
+  // (where m_CeLevel is otherwise selected).
+  using Ce = NbIotRrcSap::NprachParametersNb::CoverageEnhancementLevel;
+  if (m_forcedCeLevel == 0)
+    {
+      return Ce::zero;
+    }
+  if (m_forcedCeLevel == 1)
+    {
+      return Ce::one;
+    }
+  if (m_forcedCeLevel == 2)
+    {
+      return Ce::two;
+    }
   return m_CeLevel.coverageEnhancementLevel;
 }
 

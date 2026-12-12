@@ -156,10 +156,18 @@ public:
   /** Retarget this UeManager to another eNB RRC after inter-cell context move (P6.3). */
   void SetEnbRrc (Ptr<LteEnbRrc> rrc);
 
+  /**
+   * P6.4: after Retrieve UE Context, point SRB/DRB RLC at the local MAC and
+   * re-run RRC protocol SetupUe so Resume signalling uses this cell's SAPs.
+   */
+  void RebindMacAndRrcProtocolAfterRetrieveNb ();
+
   void NotifyDataInactivityNb(uint8_t lcid);
   
   void NotifyDataInactivitySchedulerNb();
   void NotifyDataActivitySchedulerNb();
+  /// TS 36.331: after EDT, send Early Data Complete and suspend (no extra ConnectionRelease).
+  void FinishEarlyDataNb ();
   uint64_t AttachSuspendedNb(uint32_t imsi);
   /**
    * Notify LC config result function
@@ -168,6 +176,8 @@ public:
    * \param lcid LCID
    */
   void SwitchToResumeNb();
+  /// Suspend after AS RAI if still connected (TS 36.321 Rel-14 zero BSR).
+  void RaiReleaseNb();
 
   /** 
    * Set the directory for txt file logging
@@ -666,6 +676,7 @@ private:
   EventId m_handoverLeavingTimeout;
 
   EventId m_dataInactivityTimeout;
+  bool m_raiPending{false}; ///< AS RAI received before the UE manager reached Connected
 
   EventId m_eDrxTimeout;
 
@@ -687,6 +698,9 @@ private:
    * Complete from the UE.
    */
   std::list<std::pair<uint8_t, Ptr<Packet> > > m_packetBuffer;
+  /// Optional DL NAS to piggyback on RRCEarlyDataComplete (TS 36.331 §5.3.3e).
+  Ptr<Packet> m_edtDlNas;
+  EventId m_earlyDataCompleteEvent;
 
   bool m_energyModel;
   Time m_t3412;
@@ -1389,10 +1403,16 @@ private:
   /**
    * P6.3: if resumeIdentity is parked on a peer eNB, fall back to RRC Setup
    * (TS 36.331 §5.3.3.4 — Setup in response to ResumeRequest) instead of FATAL.
-   * Full X2 Retrieve UE Context transfer is not yet modelled; UL still completes
-   * via establishment on the neighbour cell.
+   * When EnableResumeContextRetrieve is true, Prefer RetrieveUeContextNb first.
    */
   void FallbackResumeToSetupNb (uint16_t rnti, uint64_t resumeId);
+
+  /**
+   * P6.4: pull parked UeManager + MAC/RRC/CCM/S1 resume maps from owner eNB
+   * onto this cell (X2 Retrieve UE Context proxy for NB-IoT suspend).
+   * \return true if context is now local
+   */
+  bool RetrieveUeContextNb (Ptr<LteEnbRrc> owner, uint64_t resumeId);
 
   /**
    * Notify LC config result function
@@ -1915,7 +1935,11 @@ private:
   bool m_edt;
   bool m_enablePur;
   bool m_enableRai;
+  bool m_enableResumeContextRetrieve;
+  /** Set by RetrieveUeContextNb; consumed in ResumeUe to rebind local radio SAPs. */
+  bool m_pendingRadioRebindAfterRetrieve;
   Time m_raiReleaseDelay;
+  Time m_purAckAirDelay;
   std::map<uint64_t, NbIotRrcSap::PurConfigNb> m_purConfigByResumeId;
   std::map<uint16_t, uint64_t> m_purRntiToResumeId;
   std::string m_logdir;

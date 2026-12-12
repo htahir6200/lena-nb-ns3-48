@@ -245,6 +245,10 @@ public:
 
   void SendPurAckByResumeId (uint64_t resumeId, NbIotRrcSap::PurAckNb msg);
   void RegisterResumeUeSapProvider (uint64_t resumeId, LteUeRrcSapProvider* p);
+  /** P6.4: move parked UE SAP provider to a peer eNB (not SRB setup maps). */
+  void TransferParkedResume (uint64_t resumeId, Ptr<LteEnbRrcProtocolIdeal> dst);
+  /** P6.4: install transferred UE SAP provider under the neighbour RNTI. */
+  void BindRetrievedUe (uint64_t resumeId, uint16_t rnti);
 
 private:
 

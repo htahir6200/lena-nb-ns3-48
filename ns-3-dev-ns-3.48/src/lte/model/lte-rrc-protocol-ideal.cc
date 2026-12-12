@@ -368,6 +368,28 @@ LteEnbRrcProtocolIdeal::DoMoveUeToResume(uint16_t rnti, uint64_t resumeId)
   m_resumeEnbRrcSapProviderMap[resumeId] = m_enbRrcSapProviderMap[rnti];
 }
 
+void
+LteEnbRrcProtocolIdeal::TransferParkedResume (uint64_t resumeId, Ptr<LteEnbRrcProtocolIdeal> dst)
+{
+  NS_ASSERT (dst != nullptr);
+  auto pIt = m_resumeEnbRrcSapProviderMap.find (resumeId);
+  if (pIt != m_resumeEnbRrcSapProviderMap.end ())
+    {
+      dst->m_resumeEnbRrcSapProviderMap[resumeId] = pIt->second;
+      m_resumeEnbRrcSapProviderMap.erase (pIt);
+    }
+}
+
+void
+LteEnbRrcProtocolIdeal::BindRetrievedUe (uint64_t resumeId, uint16_t rnti)
+{
+  auto pIt = m_resumeEnbRrcSapProviderMap.find (resumeId);
+  NS_ASSERT_MSG (pIt != m_resumeEnbRrcSapProviderMap.end (),
+                 "BindRetrievedUe: no UE SAP provider for resumeId " << resumeId);
+  m_enbRrcSapProviderMap[rnti] = pIt->second;
+  m_resumeEnbRrcSapProviderMap.erase (pIt);
+}
+
 void 
 LteEnbRrcProtocolIdeal::DoSetupUe (uint16_t rnti, LteEnbRrcSapUser::SetupUeParameters params)
 {

@@ -5431,8 +5431,9 @@ RrcConnectionResumeCompleteNbHeader::PreSerialize () const
   // 2 options, selected 0 (c1)
   SerializeChoice (2,0,false);
 
-  // Choose spare3 NULL
-  SerializeSequence (std::bitset<4>(),false);
+  // Choose spare3 NULL; bit 0 of the spare bitmap carries the AS RAI flag
+  // (TS 36.321 5.4.8 release assistance), which the eNB needs for early suspend.
+  SerializeSequence (std::bitset<4> (m_rai ? 1 : 0),false);
 
   // Finish serialization
   FinalizeSerialization ();
@@ -5463,6 +5464,7 @@ RrcConnectionResumeCompleteNbHeader::Deserialize (Buffer::Iterator bIterator)
       // Deserialize c1
       std::bitset<4> bitset1;
       bIterator = DeserializeSequence(&bitset1,false,bIterator);
+      m_rai = bitset1[0];
     }
 
   return GetSerializedSize ();
@@ -5478,6 +5480,7 @@ void
 RrcConnectionResumeCompleteNbHeader::SetMessage (NbIotRrcSap::RrcConnectionResumeCompleteNb msg)
 {
   m_rrcTransactionIdentifier = msg.rrcTransactionIdentifier;
+  m_rai = msg.rai;
   m_isDataSerialized = false;
 }
 
@@ -5492,6 +5495,7 @@ RrcConnectionResumeCompleteNbHeader::GetMessage () const
 {
   NbIotRrcSap::RrcConnectionResumeCompleteNb msg;
   msg.rrcTransactionIdentifier = m_rrcTransactionIdentifier;
+  msg.rai = m_rai;
   return msg;
 }
 

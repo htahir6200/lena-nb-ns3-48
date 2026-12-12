@@ -306,6 +306,37 @@ NoOpComponentCarrierManager::DoResumeUe(uint16_t rnti, uint64_t resumeId){
   m_ueAttached[rnti]=m_resumeUeAttached[resumeId];
   m_resumeUeAttached.erase(resumeId);
 }
+
+void
+NoOpComponentCarrierManager::TransferParkedResume (uint64_t resumeId,
+                                                   Ptr<NoOpComponentCarrierManager> dst)
+{
+  NS_ASSERT (dst != nullptr);
+  auto sIt = m_resumeUeState.find (resumeId);
+  if (sIt != m_resumeUeState.end ())
+    {
+      dst->m_resumeUeState[resumeId] = sIt->second;
+      m_resumeUeState.erase (sIt);
+    }
+  auto eIt = m_resumeEnabledComponentCarrier.find (resumeId);
+  if (eIt != m_resumeEnabledComponentCarrier.end ())
+    {
+      dst->m_resumeEnabledComponentCarrier[resumeId] = eIt->second;
+      m_resumeEnabledComponentCarrier.erase (eIt);
+    }
+  auto rIt = m_resumeRlcLcInstantiated.find (resumeId);
+  if (rIt != m_resumeRlcLcInstantiated.end ())
+    {
+      dst->m_resumeRlcLcInstantiated[resumeId] = rIt->second;
+      m_resumeRlcLcInstantiated.erase (rIt);
+    }
+  auto aIt = m_resumeUeAttached.find (resumeId);
+  if (aIt != m_resumeUeAttached.end ())
+    {
+      dst->m_resumeUeAttached[resumeId] = aIt->second;
+      m_resumeUeAttached.erase (aIt);
+    }
+}
 std::vector<LteCcmRrcSapProvider::LcsConfig>
 NoOpComponentCarrierManager::DoSetupDataRadioBearer (EpsBearer bearer, uint8_t bearerId, uint16_t rnti, uint8_t lcid, uint8_t lcGroup, LteMacSapUser *msu)
 {

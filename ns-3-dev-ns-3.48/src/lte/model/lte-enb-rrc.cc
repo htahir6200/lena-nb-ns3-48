@@ -30,11 +30,17 @@
 #include "lte-rrc-protocol-real.h"
 #include "lte-rrc-protocol-ideal.h"
 #include "nb-iot-resume-park.h"
+#include "lte-enb-mac.h"
+#include "lte-enb-net-device.h"
+#include "epc-enb-application.h"
+#include "no-op-component-carrier-manager.h"
 
 #include <ns3/fatal-error.h>
 #include <ns3/log.h>
 #include <ns3/abort.h>
 #include <ns3/build-profile.h>
+#include <ns3/node-list.h>
+#include <ns3/node.h>
 
 #include <ns3/pointer.h>
 #include <ns3/object-map.h>
@@ -427,6 +433,115 @@ UeManager::SetEnbRrc (Ptr<LteEnbRrc> rrc)
   m_rrc = rrc;
 }
 
+void
+UeManager::RebindMacAndRrcProtocolAfterRetrieveNb ()
+{
+  NS_LOG_FUNCTION (this << m_rnti);
+  NS_ASSERT (m_rrc != nullptr);
+
+  auto rebindRlc = [this] (Ptr<LteRlc> rlc, uint8_t lcid) {
+    if (rlc == nullptr)
+      {
+        return;
+      }
+    rlc->SetLteMacSapProvider (m_rrc->m_macSapProvider);
+    rlc->SetRnti (m_rnti);
+    rlc->SetLcId (lcid);
+  };
+
+  // Ensure local MAC/CCM have this RNTI before AddLc.
+  m_rrc->m_cmacSapProvider.at (0)->AddUe (m_rnti);
+  m_rrc->m_ccmRrcSapProvider->AddUe (m_rnti, static_cast<uint8_t> (m_state));
+  for (uint8_t i = 1; i < m_rrc->m_numberOfComponentCarriers; i++)
+    {
+      m_rrc->m_cmacSapProvider.at (i)->AddUe (m_rnti);
+    }
+
+  if (m_srb0 != nullptr && m_srb0->m_rlc != nullptr)
+    {
+      rebindRlc (m_srb0->m_rlc, 0);
+      LteEnbCmacSapProvider::LcInfo lcinfo;
+      lcinfo.rnti = m_rnti;
+      lcinfo.lcId = 0;
+      lcinfo.lcGroup = 0;
+      lcinfo.qci = 0;
+      lcinfo.isGbr = false;
+      lcinfo.mbrUl = 0;
+      lcinfo.mbrDl = 0;
+      lcinfo.gbrUl = 0;
+      lcinfo.gbrDl = 0;
+      LteMacSapUser* msu =
+          m_rrc->m_ccmRrcSapProvider->ConfigureSignalBearer (lcinfo, m_srb0->m_rlc->GetLteMacSapUser ());
+      m_rrc->m_cmacSapProvider.at (m_componentCarrierId)->AddLc (lcinfo, msu);
+      m_rrc->m_ccmRrcSapProvider->AddLc (lcinfo, msu);
+    }
+  if (m_srb1 != nullptr && m_srb1->m_rlc != nullptr)
+    {
+      rebindRlc (m_srb1->m_rlc, 1);
+      if (m_srb1->m_pdcp != nullptr)
+        {
+          m_srb1->m_pdcp->SetRnti (m_rnti);
+          m_srb1->m_pdcp->SetLcId (1);
+        }
+      LteEnbCmacSapProvider::LcInfo lcinfo;
+      lcinfo.rnti = m_rnti;
+      lcinfo.lcId = 1;
+      lcinfo.lcGroup = 0;
+      lcinfo.qci = EpsBearer::GBR_CONV_VOICE;
+      lcinfo.isGbr = true;
+      lcinfo.mbrUl = 1e6;
+      lcinfo.mbrDl = 1e6;
+      lcinfo.gbrUl = 1e4;
+      lcinfo.gbrDl = 1e4;
+      LteMacSapUser* msu =
+          m_rrc->m_ccmRrcSapProvider->ConfigureSignalBearer (lcinfo, m_srb1->m_rlc->GetLteMacSapUser ());
+      m_rrc->m_cmacSapProvider.at (m_componentCarrierId)->AddLc (lcinfo, msu);
+      m_rrc->m_ccmRrcSapProvider->AddLc (lcinfo, msu);
+    }
+  for (auto it = m_drbMap.begin (); it != m_drbMap.end (); ++it)
+    {
+      const uint8_t lcid = it->second->m_logicalChannelIdentity;
+      rebindRlc (it->second->m_rlc, lcid);
+      if (it->second->m_pdcp != nullptr)
+        {
+          it->second->m_pdcp->SetRnti (m_rnti);
+          it->second->m_pdcp->SetLcId (lcid);
+        }
+      LteEnbCmacSapProvider::LcInfo lcinfo;
+      lcinfo.rnti = m_rnti;
+      lcinfo.lcId = lcid;
+      lcinfo.lcGroup = m_rrc->GetLogicalChannelGroup (it->second->m_epsBearer);
+      lcinfo.qci = it->second->m_epsBearer.qci;
+      lcinfo.isGbr = it->second->m_epsBearer.IsGbr ();
+      lcinfo.mbrUl = 1e6;
+      lcinfo.mbrDl = 1e6;
+      lcinfo.gbrUl = 1e4;
+      lcinfo.gbrDl = 1e4;
+      LteMacSapUser* msu =
+          m_rrc->m_ccmRrcSapProvider->ConfigureSignalBearer (lcinfo, it->second->m_rlc->GetLteMacSapUser ());
+      m_rrc->m_cmacSapProvider.at (m_componentCarrierId)->AddLc (lcinfo, msu);
+      m_rrc->m_ccmRrcSapProvider->AddLc (lcinfo, msu);
+    }
+
+  LteEnbRrcSapUser::SetupUeParameters ueParams;
+  ueParams.srb0SapProvider = m_srb0->m_rlc->GetLteRlcSapProvider ();
+  ueParams.srb1SapProvider = m_srb1->m_pdcp->GetLtePdcpSapProvider ();
+  m_rrc->m_rrcSapUser->SetupUe (m_rnti, ueParams);
+
+  LteEnbCmacSapProvider::UeConfig req;
+  req.m_rnti = m_rnti;
+  req.m_transmissionMode = m_physicalConfigDedicated.antennaInfo.transmissionMode;
+  for (uint16_t i = 0; i < m_rrc->m_numberOfComponentCarriers; i++)
+    {
+      m_rrc->m_cmacSapProvider.at (i)->UeUpdateConfigurationReq (req);
+      // Temp RA UE already registered this RNTI at PHY; do not AddUe again.
+      m_rrc->m_cphySapProvider.at (i)->SetTransmissionMode (
+          m_rnti, m_physicalConfigDedicated.antennaInfo.transmissionMode);
+      m_rrc->m_cphySapProvider.at (i)->SetSrsConfigurationIndex (
+          m_rnti, m_physicalConfigDedicated.soundingRsUlConfigDedicated.srsConfigIndex);
+    }
+}
+
 void 
 UeManager::SetResumeId(uint64_t resumeId)
 {
@@ -440,6 +555,7 @@ UeManager::InitialContextSetupRequest ()
   if (m_state == ATTACH_REQUEST)
     {
       SwitchToState (CONNECTED_NORMALLY);
+      NotifyDataInactivitySchedulerNb ();
     }
   else if (m_state == IDLE_SUSPEND_PSM){
     return; 
@@ -874,16 +990,13 @@ UeManager::SendData (uint8_t bid, Ptr<Packet> p)
       break;
     case IDLE_EARLY_DATA_TRANSMISSION:
       {
-        // Answer message for the early data transmission
-
-        // send RRC Early Data Transmission Complete to UE
-        // For now, we assume that the meesage will definitely fit into dedicated nas => TBS < 680
-        NbIotRrcSap::RrcEarlyDataCompleteNb msg;
-        msg.dedicatedInfoNas = p;
-
-        m_rrc->m_rrcSapUser->SendRrcEarlyDataCompleteNb (m_rnti, msg);
-
+        // Hold DL until FinishEarlyDataNb (one-shot NAS in Early Data Complete).
+        if (m_edtDlNas == nullptr)
+          {
+            m_edtDlNas = p;
+          }
       }
+      break;
     case HANDOVER_JOINING:
       {
         // Buffer data until RRC Connection Reconfiguration Complete message is received
@@ -1186,7 +1299,19 @@ UeManager::RecvRrcEarlyDataRequestNb (NbIotRrcSap::RrcEarlyDataRequestNb msg)
       {
         m_connectionRequestTimeout.Cancel ();
 
-        if (m_rrc->m_edt)
+        // Control-plane EDT needs the UE context (S1 bearer / resume state) at this eNB.
+        // A UE that camps on a cell without its context gets the EDT fallback of
+        // TS 36.331 5.3.3.4: RRCConnectionSetup, i.e. an ordinary connection.
+        bool edtContextHere = false;
+        for (const auto& kv : m_rrc->m_ueResumedMap)
+          {
+            if (kv.second != nullptr && kv.second->GetImsi () == msg.sTmsiNb.mTmsi)
+              {
+                edtContextHere = true;
+                break;
+              }
+          }
+        if (m_rrc->m_edt && edtContextHere)
           {
               m_imsi = msg.sTmsiNb.mTmsi;
               m_rrc->m_s1SapProvider->InitialUeMessage(m_imsi, m_rnti);
@@ -1197,17 +1322,36 @@ UeManager::RecvRrcEarlyDataRequestNb (NbIotRrcSap::RrcEarlyDataRequestNb msg)
                 EpsBearerTag tag;
                 tag.SetRnti (m_rnti);
                 tag.SetBid (Lcid2Bid (3));
-                msg.dedicatedInfoNas->AddPacketTag (tag);
+                // The ideal RRC SAP hands over the UE's own packet object: tag a copy, or a
+                // later DRB retransmission of the same buffered SDU carries the tag twice.
+                Ptr<Packet> nasCopy = msg.dedicatedInfoNas->Copy ();
+                nasCopy->AddPacketTag (tag);
 
                 m_rrc->LogDataReception(m_imsi);
 
-                m_rrc->m_forwardUpCallback (msg.dedicatedInfoNas);
+                m_rrc->m_forwardUpCallback (nasCopy);
               }
+              // TS 36.331 §5.3.3e: complete EDT even with no DL NAS (ITR=0 / UL-only).
+              if (m_earlyDataCompleteEvent.IsPending ())
+                {
+                  m_earlyDataCompleteEvent.Cancel ();
+                }
+              m_earlyDataCompleteEvent =
+                  Simulator::Schedule (m_rrc->m_purAckAirDelay, &UeManager::FinishEarlyDataNb, this);
 
             }
         else if (m_rrc->m_admitRrcConnectionRequest)
             {
               //m_imsi = msg.ueIdentity;
+              if (m_componentCarrierId < m_rrc->m_cmacSapProvider.size ())
+                {
+                  // EDT Msg3 has no data-volume report: announce Msg5 (SetupComplete,
+                  // 8 B MAC) only. The buffered SDU follows on a BSR-driven grant once the
+                  // DRB exists here; a larger Msg5 grant would carry it before the DRB setup.
+                  m_rrc->m_cmacSapProvider.at (m_componentCarrierId)
+                      ->SetExpectedMsg5Nb (m_rnti, 8);
+                }
+              m_imsi = msg.sTmsiNb.mTmsi; // S-TMSI carries the IMSI in this model
               LteRrcSap::RrcConnectionSetup msg2;
               msg2.rrcTransactionIdentifier = GetNewRrcTransactionIdentifier ();
               msg2.radioResourceConfigDedicated = BuildRadioResourceConfigDedicated ();
@@ -1258,13 +1402,27 @@ UeManager::RecvPurUlTransmissionNb (NbIotRrcSap::PurUlTransmissionNb msg)
             EpsBearerTag tag;
             tag.SetRnti (m_rnti);
             tag.SetBid (Lcid2Bid (3));
-            msg.dedicatedInfoNas->AddPacketTag (tag);
+            // The ideal RRC SAP hands over the UE's own packet object: tag a copy, or a
+            // later DRB retransmission of the same buffered SDU carries the tag twice.
+            Ptr<Packet> nasCopy = msg.dedicatedInfoNas->Copy ();
+            nasCopy->AddPacketTag (tag);
             m_rrc->LogDataReception (m_imsi);
-            m_rrc->m_forwardUpCallback (msg.dedicatedInfoNas);
+            m_rrc->m_forwardUpCallback (nasCopy);
           }
         NbIotRrcSap::PurAckNb ack;
         ack.ack = true;
-        m_rrc->DeliverPurAckNb (m_resumeId, ack);
+        // P6.4: schedule ACK after air proxy delay (NPDCCH listen + L1 ACK).
+        // Protocol still delivers via SAP (not real PUR-RNTI NPDCCH).
+        if (!m_rrc->m_logdir.empty ())
+          {
+            std::ofstream lf (m_rrc->m_logdir + "MAC.log", std::ios_base::app);
+            lf << Simulator::Now ().GetMilliSeconds () << ",PurAckDlScheduled," << m_resumeId
+               << "," << m_rrc->m_purAckAirDelay.GetMilliSeconds () << "\n";
+          }
+        std::cout << "P6.4_PUR_ACK_SCHEDULED resumeId=" << m_resumeId
+                  << " delayMs=" << m_rrc->m_purAckAirDelay.GetMilliSeconds () << std::endl;
+        Simulator::Schedule (m_rrc->m_purAckAirDelay, &LteEnbRrc::DeliverPurAckNb, m_rrc,
+                             m_resumeId, ack);
       }
       break;
 
@@ -1306,6 +1464,10 @@ UeManager::RecvRrcConnectionSetupCompleted (LteRrcSap::RrcConnectionSetupComplet
       //m_eDrxCycle   =  (MilliSeconds (m_rrc->m_eDrxCycle));   // ptw ranges from 2.56 to 40.96 (2.56/16)
 
       m_rrc->m_connectionEstablishedTrace (m_imsi, m_rrc->ComponentCarrierToCellId (m_componentCarrierId), m_rnti);
+      if (m_state == CONNECTED_NORMALLY)
+        {
+          NotifyDataInactivitySchedulerNb ();
+        }
       break;
 
     default:
@@ -1331,9 +1493,12 @@ UeManager::RecvRrcConnectionResumeCompletedNb (NbIotRrcSap::RrcConnectionResumeC
             EpsBearerTag tag;
             tag.SetRnti (m_rnti);
             tag.SetBid (Lcid2Bid (3));
-            msg.dedicatedInfoNas->AddPacketTag (tag);
+            // The ideal RRC SAP hands over the UE's own packet object: tag a copy, or a
+            // later DRB retransmission of the same buffered SDU carries the tag twice.
+            Ptr<Packet> nasCopy = msg.dedicatedInfoNas->Copy ();
+            nasCopy->AddPacketTag (tag);
             m_rrc->LogDataReception(m_imsi);
-            m_rrc->m_forwardUpCallback (msg.dedicatedInfoNas);
+            m_rrc->m_forwardUpCallback (nasCopy);
           }
         }
       else
@@ -1341,13 +1506,20 @@ UeManager::RecvRrcConnectionResumeCompletedNb (NbIotRrcSap::RrcConnectionResumeC
           SwitchToState (CONNECTED_NORMALLY);
         }
       m_rrc->m_connectionEstablishedTrace (m_imsi, m_rrc->ComponentCarrierToCellId (m_componentCarrierId), m_rnti);
-      if (msg.rai || m_rrc->m_enableRai)
+      // RAI is UE-signalled (TS 36.321 §5.4.8): release early only if the eNB supports it
+      // AND the UE indicated no further UL data; otherwise keep the data-inactivity timer.
+      if (msg.rai && m_rrc->m_enableRai)
         {
           if (m_dataInactivityTimeout.IsPending ())
             {
               m_dataInactivityTimeout.Cancel ();
             }
           Simulator::Schedule (m_rrc->m_raiReleaseDelay, &UeManager::SwitchToResumeNb, this);
+        }
+      else
+        {
+          // ITR=0: suspend now even if UL BSR remains (kills connected-NPDCCH dwell).
+          NotifyDataInactivitySchedulerNb ();
         }
       break;
 
@@ -1658,6 +1830,7 @@ UeManager::CancelPendingEvents ()
   m_handoverJoiningTimeout.Cancel ();
   m_handoverLeavingTimeout.Cancel ();
   m_dataInactivityTimeout.Cancel ();
+  m_earlyDataCompleteEvent.Cancel ();
 }
 
 uint8_t
@@ -1821,6 +1994,12 @@ UeManager::SwitchToState (State newState)
   NS_LOG_INFO (this << " IMSI " << m_imsi << " RNTI " << m_rnti << " UeManager "
                     << ToString (oldState) << " --> " << ToString (newState));
   m_stateTransitionTrace (m_imsi, m_rrc->ComponentCarrierToCellId (m_componentCarrierId), m_rnti, oldState, newState);
+  if (m_componentCarrierId < m_rrc->m_cmacSapProvider.size ())
+    {
+      m_rrc->m_cmacSapProvider.at (m_componentCarrierId)
+          ->SetUeSuspendedNb (m_rnti,
+                              newState == IDLE_SUSPEND_EDRX || newState == IDLE_SUSPEND_PSM);
+    }
   //NS_BUILD_DEBUG(std::cout  << int(newState) << ToString(newState) << std::endl);
   switch (newState)
     {
@@ -1852,6 +2031,12 @@ UeManager::SwitchToState (State newState)
           {
             StartDataRadioBearers ();
           }
+        // AS RAI that arrived during attach/reconfiguration (Setup path) applies now.
+        if (m_raiPending)
+          {
+            m_raiPending = false;
+            Simulator::Schedule (m_rrc->m_raiReleaseDelay, &UeManager::RaiReleaseNb, this);
+          }
       }
       break;
 
@@ -1864,6 +2049,14 @@ UeManager::SwitchToState (State newState)
     case HANDOVER_LEAVING:
       break;
     case IDLE_SUSPEND_EDRX:
+      if (m_eDrxTimeout.IsPending ())
+        {
+          m_eDrxTimeout.Cancel ();
+        }
+      if (m_psmTimeout.IsPending ())
+        {
+          m_psmTimeout.Cancel ();
+        }
       if(m_enablePSM){
         m_eDrxTimeout = Simulator::Schedule(m_t3324, &UeManager::SwitchToState, this, IDLE_SUSPEND_PSM);
       }else{
@@ -1872,7 +2065,14 @@ UeManager::SwitchToState (State newState)
       break;
     case IDLE_SUSPEND_PSM:
       // Move from eDRX to PSM
-      m_psmTimeout = Simulator::Schedule(m_t3412-m_t3324, &UeManager::SwitchToState, this, CONNECTED_TAU);
+      if (m_psmTimeout.IsPending ())
+        {
+          m_psmTimeout.Cancel ();
+        }
+      {
+        Time psmLeft = (m_t3412 > m_t3324) ? (m_t3412 - m_t3324) : m_t3412;
+        m_psmTimeout = Simulator::Schedule(psmLeft, &UeManager::SwitchToState, this, CONNECTED_TAU);
+      }
       break;
     case CONNECTED_TAU:
       // usually wait for TAU but no TAU implemented yet
@@ -1959,7 +2159,34 @@ UeManager::BuildNonCriticalExtentionConfigurationCa ()
 }
 
 void UeManager::NotifyDataInactivityNb(uint8_t lcid){
+  // AS RAI (zero BSR, TS 36.321 Rel-14): suspend after RaiReleaseDelay if the eNB supports RAI.
+  if (!m_rrc->m_enableRai)
+    {
+      return;
+    }
+  if (m_state != CONNECTED_NORMALLY)
+    {
+      // e.g. DRB data during attach/reconfiguration after Setup: apply on entering Connected.
+      m_raiPending = true;
+      return;
+    }
+  if (m_dataInactivityTimeout.IsPending ())
+    {
+      m_dataInactivityTimeout.Cancel ();
+    }
+  Simulator::Schedule (m_rrc->m_raiReleaseDelay, &UeManager::RaiReleaseNb, this);
+}
 
+void UeManager::RaiReleaseNb(){
+  if (m_state != CONNECTED_NORMALLY)
+    {
+      return;
+    }
+  if (m_dataInactivityTimeout.IsPending ())
+    {
+      m_dataInactivityTimeout.Cancel ();
+    }
+  SwitchToResumeNb ();
 }
 void UeManager::NotifyDataInactivitySchedulerNb(){
   if (m_state == CONNECTED_NORMALLY){
@@ -1968,18 +2195,52 @@ void UeManager::NotifyDataInactivitySchedulerNb(){
         m_dataInactivityTimeout.Cancel();
       }
     // P2.4: always read live eNB attribute (Config/CLI); was hardcoded 40 ms on UeManager
+    // ITR=0: next-event suspend (TS 36.331 DataInactivityTimer not started → release).
     Time interval = m_rrc->GetDataInactivityTimer ();
+    if (interval.IsZero ())
+      {
+        interval = MicroSeconds (1);
+      }
     m_dataInactivityTimeout = Simulator::Schedule(interval, &UeManager::SwitchToResumeNb, this);
   }
 }
 
 void UeManager::NotifyDataActivitySchedulerNb(){
+    // ITR=0: leftover BSR / extra grants must not postpone suspend.
+    if (m_rrc->GetDataInactivityTimer ().IsZero ())
+      {
+        return;
+      }
     if (m_dataInactivityTimeout.IsPending ())
       {
         m_dataInactivityTimeout.Cancel();
       }
 }
+
+void
+UeManager::FinishEarlyDataNb ()
+{
+  NS_LOG_FUNCTION (this);
+  if (m_state != IDLE_EARLY_DATA_TRANSMISSION)
+    {
+      return;
+    }
+  NbIotRrcSap::RrcEarlyDataCompleteNb msg;
+  msg.dedicatedInfoNas = (m_edtDlNas != nullptr) ? m_edtDlNas : Create<Packet> (0);
+  m_edtDlNas = nullptr;
+  m_rrc->m_rrcSapUser->SendRrcEarlyDataCompleteNb (m_rnti, msg);
+  m_resumeId = m_rrc->DoAllocateTemporaryResumeId ();
+  if (m_rrc->m_enablePur)
+    {
+      NbIotRrcSap::PurConfigNb purCfg =
+          NbIotRrcSap::PurConfigNb::MakeDefaultPurConfig (m_resumeId);
+      m_rrc->StorePurConfig (m_resumeId, purCfg);
+    }
+  SwitchToState (IDLE_SUSPEND_EDRX);
+  Simulator::Schedule (MilliSeconds (1000), &LteEnbRrc::MoveUeToResumed, m_rrc, m_rnti, m_resumeId);
+}
 void UeManager::SwitchToResumeNb(){
+  m_raiPending = false;
   NbIotRrcSap::RrcConnectionReleaseNb msg;
   msg.rrcTransactionIdentifier = GetNewRrcTransactionIdentifier ();
   msg.releaseCauseNb = NbIotRrcSap::RrcConnectionReleaseNb::ReleaseCauseNb::rrc_Suspend;
@@ -2030,7 +2291,10 @@ LteEnbRrc::LteEnbRrc ()
     m_edt(true),
     m_enablePur (false),
     m_enableRai (false),
-    m_raiReleaseDelay (MilliSeconds (10))
+    m_enableResumeContextRetrieve (false),
+    m_pendingRadioRebindAfterRetrieve (false),
+    m_raiReleaseDelay (MilliSeconds (10)),
+    m_purAckAirDelay (MilliSeconds (4))
 {
   NS_LOG_FUNCTION (this);
   m_legacy_lte = false;
@@ -2146,11 +2410,11 @@ LteEnbRrc::GetTypeId (void)
               MakeIntegerChecker<int32_t> ())
     .AddAttribute ("DataInactivityTimer",
               "Connected-mode data inactivity before RRC suspend (TS 36.331 DataInactivityTimer scale). "
-              "Range 1 ms … 180 s (s1…s180). Default 10 s for multi-packet sessions. "
+              "Range 0 … 180 s (0 = suspend immediately after EDT/Resume). Default 10 s. "
               "Replaces former RrcReleaseInterval (ms integer).",
               TimeValue (Seconds (10)),
               MakeTimeAccessor (&LteEnbRrc::SetDataInactivityTimer, &LteEnbRrc::GetDataInactivityTimer),
-              MakeTimeChecker (MilliSeconds (1), Seconds (180)))
+              MakeTimeChecker (Seconds (0), Seconds (180)))
     .AddAttribute ("EnablePSM",
                "If true, PSM will be enabled.",
                BooleanValue (true),
@@ -2166,6 +2430,18 @@ LteEnbRrc::GetTypeId (void)
                BooleanValue (false),
                MakeBooleanAccessor (&LteEnbRrc::m_enableRai),
                MakeBooleanChecker ())
+    .AddAttribute ("EnableResumeContextRetrieve",
+               "P6.4: on neighbour ResumeRequest, retrieve parked AS context from the "
+               "owner eNB (Retrieve UE Context proxy) instead of Setup fallback.",
+               BooleanValue (false),
+               MakeBooleanAccessor (&LteEnbRrc::m_enableResumeContextRetrieve),
+               MakeBooleanChecker ())
+    .AddAttribute ("PurAckAirDelay",
+               "P6.4: DL PUR ACK SAP delay after UL reception (NPDCCH/ACK air proxy; "
+               "default 4 ms per 36.321 response-window start offset).",
+               TimeValue (MilliSeconds (4)),
+               MakeTimeAccessor (&LteEnbRrc::m_purAckAirDelay),
+               MakeTimeChecker (MilliSeconds (0), MilliSeconds (80)))
     .AddAttribute ("RaiReleaseDelay",
                "Delay before RAI-triggered RRC suspend after resume-complete.",
                TimeValue (MilliSeconds (10)),
@@ -2931,11 +3207,149 @@ LteEnbRrc::DoRecvRrcConnectionResumeRequestNb (uint16_t rnti, NbIotRrcSap::RrcCo
 {
   NS_LOG_FUNCTION (this << rnti << msg.resumeIdentity);
   NbIotResumePark::Get ().RegisterEnbRrc (this);
+  if (!DoCheckIfResumeIdExists (msg.resumeIdentity) && m_enableResumeContextRetrieve)
+    {
+      Ptr<LteEnbRrc> owner = NbIotResumePark::Get ().FindOwner (msg.resumeIdentity);
+      if (owner != nullptr && owner != this)
+        {
+          RetrieveUeContextNb (owner, msg.resumeIdentity);
+        }
+    }
   if (DoCheckIfResumeIdExists (msg.resumeIdentity) && m_admitRrcConnectionResumeRequest)
     {
       ResumeUe (rnti, msg.resumeIdentity);
     }
   GetUeManagerbyRnti (rnti)->RecvRrcConnectionResumeRequestNb (msg);
+}
+
+namespace {
+
+Ptr<LteEnbNetDevice>
+FindEnbNetDeviceForRrc (Ptr<LteEnbRrc> rrc)
+{
+  for (NodeList::Iterator i = NodeList::Begin (); i != NodeList::End (); ++i)
+    {
+      Ptr<Node> node = *i;
+      for (uint32_t j = 0; j < node->GetNDevices (); ++j)
+        {
+          Ptr<LteEnbNetDevice> enb = node->GetDevice (j)->GetObject<LteEnbNetDevice> ();
+          if (enb != nullptr && enb->GetRrc () == rrc)
+            {
+              return enb;
+            }
+        }
+    }
+  return nullptr;
+}
+
+Ptr<EpcEnbApplication>
+FindEpcEnbApplication (Ptr<LteEnbNetDevice> enb)
+{
+  if (enb == nullptr || enb->GetNode () == nullptr)
+    {
+      return nullptr;
+    }
+  Ptr<Node> node = enb->GetNode ();
+  for (uint32_t i = 0; i < node->GetNApplications (); ++i)
+    {
+      Ptr<EpcEnbApplication> app = DynamicCast<EpcEnbApplication> (node->GetApplication (i));
+      if (app != nullptr)
+        {
+          return app;
+        }
+    }
+  return nullptr;
+}
+
+} // namespace
+
+bool
+LteEnbRrc::RetrieveUeContextNb (Ptr<LteEnbRrc> owner, uint64_t resumeId)
+{
+  NS_LOG_FUNCTION (this << owner << resumeId);
+  if (owner == nullptr || owner == this)
+    {
+      return false;
+    }
+  if (DoCheckIfResumeIdExists (resumeId))
+    {
+      return true;
+    }
+  auto it = owner->m_ueResumedMap.find (static_cast<uint16_t> (resumeId));
+  if (it == owner->m_ueResumedMap.end () || it->second == nullptr)
+    {
+      return false;
+    }
+
+  Ptr<UeManager> um = it->second;
+  owner->m_ueResumedMap.erase (it);
+  um->SetEnbRrc (this);
+  m_ueResumedMap[static_cast<uint16_t> (resumeId)] = um;
+
+  auto purIt = owner->m_purConfigByResumeId.find (resumeId);
+  if (purIt != owner->m_purConfigByResumeId.end ())
+    {
+      m_purConfigByResumeId[resumeId] = purIt->second;
+      owner->m_purConfigByResumeId.erase (purIt);
+    }
+
+  Ptr<LteEnbNetDevice> ownerDev = FindEnbNetDeviceForRrc (owner);
+  Ptr<LteEnbNetDevice> dstDev = FindEnbNetDeviceForRrc (this);
+  if (ownerDev != nullptr && dstDev != nullptr)
+    {
+      Ptr<LteEnbMac> ownerMac = ownerDev->GetMac ();
+      Ptr<LteEnbMac> dstMac = dstDev->GetMac ();
+      if (ownerMac != nullptr && dstMac != nullptr)
+        {
+          ownerMac->TransferParkedResume (resumeId, dstMac);
+        }
+
+      Ptr<NoOpComponentCarrierManager> ownerCcm =
+          DynamicCast<NoOpComponentCarrierManager> (ownerDev->GetComponentCarrierManager ());
+      Ptr<NoOpComponentCarrierManager> dstCcm =
+          DynamicCast<NoOpComponentCarrierManager> (dstDev->GetComponentCarrierManager ());
+      if (ownerCcm != nullptr && dstCcm != nullptr)
+        {
+          ownerCcm->TransferParkedResume (resumeId, dstCcm);
+        }
+
+      Ptr<EpcEnbApplication> ownerEpc = FindEpcEnbApplication (ownerDev);
+      Ptr<EpcEnbApplication> dstEpc = FindEpcEnbApplication (dstDev);
+      if (ownerEpc != nullptr && dstEpc != nullptr)
+        {
+          ownerEpc->TransferParkedResume (resumeId, dstEpc);
+        }
+    }
+
+  Ptr<LteEnbRrcProtocolReal> ownerPr = owner->GetObject<LteEnbRrcProtocolReal> ();
+  Ptr<LteEnbRrcProtocolReal> dstPr = GetObject<LteEnbRrcProtocolReal> ();
+  if (ownerPr != nullptr && dstPr != nullptr)
+    {
+      // Only the UE SAP provider is transferable; SRB setup maps stay on source
+      // and are rebound locally in ResumeUe (P6.4 radio rebind).
+      ownerPr->TransferParkedResume (resumeId, dstPr);
+    }
+  else
+    {
+      Ptr<LteEnbRrcProtocolIdeal> ownerPi = owner->GetObject<LteEnbRrcProtocolIdeal> ();
+      Ptr<LteEnbRrcProtocolIdeal> dstPi = GetObject<LteEnbRrcProtocolIdeal> ();
+      if (ownerPi != nullptr && dstPi != nullptr)
+        {
+          ownerPi->TransferParkedResume (resumeId, dstPi);
+        }
+    }
+
+  m_pendingRadioRebindAfterRetrieve = true;
+  NbIotResumePark::Get ().RegisterEnbRrc (this);
+  if (!m_logdir.empty ())
+    {
+      std::ofstream lf (m_logdir + "MAC.log", std::ios_base::app);
+      lf << Simulator::Now ().GetMilliSeconds () << ",ResumeContextRetrieve," << resumeId << ","
+         << ComponentCarrierToCellId (0) << "\n";
+    }
+  std::cout << "P6.4_CONTEXT_RETRIEVE resumeId=" << resumeId
+            << " -> cell=" << ComponentCarrierToCellId (0) << std::endl;
+  return true;
 }
 
 void
@@ -3555,10 +3969,35 @@ LteEnbRrc::ResumeUe(uint16_t rnti, uint64_t resumeId){
   // Resume Old UeManager
   m_ueActiveMap[rnti] = m_ueResumedMap[resumeId];
   m_ueActiveMap[rnti]->SetRnti(rnti);
-  m_cmacSapProvider.at(0)->ResumeUe(rnti, resumeId);
-  m_rrcSapUser->ResumeUe(rnti,resumeId);
-  m_ccmRrcSapProvider->ResumeUe(rnti, resumeId);
-  m_s1SapProvider->ResumeUe(rnti, resumeId);
+  const bool rebind = m_pendingRadioRebindAfterRetrieve;
+  m_pendingRadioRebindAfterRetrieve = false;
+  if (rebind)
+    {
+      // P6.4: do not install source-cell MAC/CCM/RRC SAP maps. Rebuild LCs locally
+      // and only restore S1 TEIDs + UE RRC SAP provider.
+      m_s1SapProvider->ResumeUe (rnti, resumeId);
+      m_ueActiveMap[rnti]->RebindMacAndRrcProtocolAfterRetrieveNb ();
+      Ptr<LteEnbRrcProtocolReal> pr = GetObject<LteEnbRrcProtocolReal> ();
+      if (pr != nullptr)
+        {
+          pr->BindRetrievedUe (resumeId, rnti);
+        }
+      else
+        {
+          Ptr<LteEnbRrcProtocolIdeal> pi = GetObject<LteEnbRrcProtocolIdeal> ();
+          if (pi != nullptr)
+            {
+              pi->BindRetrievedUe (resumeId, rnti);
+            }
+        }
+    }
+  else
+    {
+      m_cmacSapProvider.at(0)->ResumeUe(rnti, resumeId);
+      m_rrcSapUser->ResumeUe (rnti, resumeId);
+      m_ccmRrcSapProvider->ResumeUe(rnti, resumeId);
+      m_s1SapProvider->ResumeUe(rnti, resumeId);
+    }
 
   m_ueResumedMap.erase(resumeId);
 }

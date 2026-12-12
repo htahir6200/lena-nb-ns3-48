@@ -30,6 +30,7 @@
 #include "ns3/config-store-module.h"
 #include "ns3/random-variable-stream.h"
 #include "ns3/lte-module.h"
+#include "ns3/nb-iot-rai-tag.h"
 #include <ns3/winner-plus-propagation-loss-model.h>
 //#include "ns3/gtk-config-store.h"
 #include <chrono>
@@ -39,6 +40,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -49,11 +51,58 @@ NS_LOG_COMPONENT_DEFINE ("LenaNb5G");
 /**
  * P3.2: multi/burst UL — N packets per session, sessions every sessionPeriod.
  */
+/**
+ * Zero-size byte tag carrying a unique UL application sequence number, so a UL SDU
+ * that reaches the server twice (PUR ACK lost -> Resume resend) is counted once.
+ */
+class NbIotUlSeqTag : public Tag
+{
+public:
+  static TypeId GetTypeId ()
+  {
+    static TypeId tid = TypeId ("ns3::NbIotUlSeqTag").SetParent<Tag> ().AddConstructor<NbIotUlSeqTag> ();
+    return tid;
+  }
+  TypeId GetInstanceTypeId () const override
+  {
+    return GetTypeId ();
+  }
+  uint32_t GetSerializedSize () const override
+  {
+    return 8;
+  }
+  void Serialize (TagBuffer i) const override
+  {
+    i.WriteU64 (m_seq);
+  }
+  void Deserialize (TagBuffer i) override
+  {
+    m_seq = i.ReadU64 ();
+  }
+  void Print (std::ostream& os) const override
+  {
+    os << "seq=" << m_seq;
+  }
+  uint64_t m_seq{0}; ///< unique UL sequence number
+};
+
+static uint64_t g_ulNextSeq = 1;
+
+/// Attach a fresh sequence tag to an outgoing UL packet (byte tags may be added to const packets).
+static void
+TagUlPacket (Ptr<const Packet> p)
+{
+  NbIotUlSeqTag tag;
+  tag.m_seq = g_ulNextSeq++;
+  p->AddByteTag (tag);
+}
+
 class NbIotSessionTrafficApp : public Application
 {
 public:
   NbIotSessionTrafficApp ()
     : m_socket (0),
+      m_peer (Ipv4Address::GetAny (), 0),
       m_port (0),
       m_pktSize (49),
       m_packetsPerSession (1),
@@ -138,6 +187,11 @@ private:
         return;
       }
     Ptr<Packet> p = Create<Packet> (m_pktSize);
+    TagUlPacket (p);
+    if (m_sentInSession + 1 < m_packetsPerSession)
+      {
+        p->AddByteTag (NbIotMoreDataTag ()); // more UL data follows in this session
+      }
     m_socket->Send (p);
     ++m_totalSent;
     ++m_sentInSession;
@@ -148,16 +202,13 @@ private:
     else
       {
         ++m_sessionsDone;
-        if (m_maxSessions == 0 || m_sessionsDone < m_maxSessions)
-          {
-            m_sessionEvent =
-                Simulator::Schedule (m_sessionPeriod, &NbIotSessionTrafficApp::ScheduleSession, this);
-          }
+        m_sessionEvent =
+            Simulator::Schedule (m_sessionPeriod, &NbIotSessionTrafficApp::ScheduleSession, this);
       }
   }
 
   Ptr<Socket> m_socket;
-  InetSocketAddress m_peer{Ipv4Address::GetAny (), 0};
+  InetSocketAddress m_peer;
   uint16_t m_port;
   uint32_t m_pktSize;
   uint32_t m_packetsPerSession;
@@ -174,17 +225,128 @@ private:
 
 static uint64_t g_ulOffered = 0;
 static uint64_t g_ulDelivered = 0;
+// Unique delivered UL packets (by ns-3 packet UID): a PUR SDU whose ACK is lost is
+// resent via Resume and must not be counted twice.
+static std::set<uint64_t> g_ulSeenUids;
+static uint64_t g_ulDuplicates = 0;
 
 static void
-CountUlOffered (Ptr<const Packet> /*p*/, const Address& /*from*/, const Address& /*to*/)
+CountUniqueUlDelivery (Ptr<const Packet> p)
 {
+  // Prefer the application sequence tag; fall back to the packet UID if it was lost.
+  NbIotUlSeqTag tag;
+  const uint64_t key = p->FindFirstMatchingByteTag (tag) ? (tag.m_seq | (1ULL << 63))
+                                                         : p->GetUid ();
+  if (g_ulSeenUids.insert (key).second)
+    {
+      ++g_ulDelivered;
+    }
+  else
+    {
+      ++g_ulDuplicates;
+    }
+}
+
+/**
+ * UDP echo with configurable processing delay (app ACK delay OFAT).
+ * When delay is zero, behaves like an immediate echo.
+ */
+class NbIotDelayedEchoServer : public Application
+{
+public:
+  NbIotDelayedEchoServer ()
+    : m_socket (0),
+      m_port (9),
+      m_delay (Seconds (0)),
+      m_running (false)
+  {
+  }
+
+  void Configure (uint16_t port, Time delay)
+  {
+    m_port = port;
+    m_delay = delay;
+  }
+
+private:
+  virtual void StartApplication ()
+  {
+    m_running = true;
+    m_socket = Socket::CreateSocket (GetNode (), UdpSocketFactory::GetTypeId ());
+    InetSocketAddress local = InetSocketAddress (Ipv4Address::GetAny (), m_port);
+    if (m_socket->Bind (local) == -1)
+      {
+        NS_FATAL_ERROR ("NbIotDelayedEchoServer bind failed");
+      }
+    m_socket->SetRecvCallback (MakeCallback (&NbIotDelayedEchoServer::HandleRead, this));
+  }
+
+  virtual void StopApplication ()
+  {
+    m_running = false;
+    if (m_socket)
+      {
+        m_socket->SetRecvCallback (MakeNullCallback<void, Ptr<Socket>> ());
+        m_socket->Close ();
+        m_socket = 0;
+      }
+  }
+
+  void HandleRead (Ptr<Socket> socket)
+  {
+    Address from;
+    while (Ptr<Packet> packet = socket->RecvFrom (from))
+      {
+        m_rxTrace (packet);
+        CountUniqueUlDelivery (packet);
+        Ptr<Packet> reply = packet->Copy ();
+        reply->RemoveAllPacketTags ();
+        reply->RemoveAllByteTags ();
+        if (m_delay.IsZero ())
+          {
+            socket->SendTo (reply, 0, from);
+          }
+        else
+          {
+            Simulator::Schedule (m_delay, &NbIotDelayedEchoServer::SendReply, this, socket, reply,
+                                 from);
+          }
+      }
+  }
+
+  void SendReply (Ptr<Socket> socket, Ptr<Packet> reply, Address from)
+  {
+    if (!m_running || !socket)
+      {
+        return;
+      }
+    socket->SendTo (reply, 0, from);
+  }
+
+  Ptr<Socket> m_socket;
+  uint16_t m_port;
+  Time m_delay;
+  bool m_running;
+  TracedCallback<Ptr<const Packet>> m_rxTrace;
+
+public:
+  TracedCallback<Ptr<const Packet>>& GetRxTrace ()
+  {
+    return m_rxTrace;
+  }
+};
+
+static void
+CountUlOffered (Ptr<const Packet> p, const Address& /*from*/, const Address& /*to*/)
+{
+  TagUlPacket (p);
   ++g_ulOffered;
 }
 
 static void
-CountUlDelivered (Ptr<const Packet> /*p*/, const Address& /*from*/)
+CountUlDelivered (Ptr<const Packet> p, const Address& /*from*/)
 {
-  ++g_ulDelivered;
+  CountUniqueUlDelivery (p);
 }
 
 static WinnerPlusEnvironmentType
@@ -279,7 +441,17 @@ WriteKpiSummary (const std::string& logdir,
                  uint32_t numDeep,
                  double wallSeconds,
                  uint32_t numEnb,
-                 double enbDist)
+                 double enbDist,
+                 int ceLevelCli,
+                 bool errorModel,
+                 double dataBlerFloor,
+                 double ctrlErrorFloor,
+                 bool forceResumeNeighbor,
+                 bool retrieveResumeContext,
+                 bool ciot,
+                 bool edt,
+                 bool pur,
+                 bool rai)
 {
   CellKpiBucket all;
   std::map<uint16_t, CellKpiBucket> byCell;
@@ -441,22 +613,60 @@ WriteKpiSummary (const std::string& logdir,
   const double pdr =
       (g_ulOffered > 0) ? (static_cast<double> (g_ulDelivered) / static_cast<double> (g_ulOffered))
                         : 0.0;
+  std::cout << "ulOffered=" << g_ulOffered << " ulDelivered=" << g_ulDelivered
+            << " ulDuplicates=" << g_ulDuplicates << std::endl;
   const double meanRaMs = (all.raSuccess > 0) ? (all.raDelaySumMs / all.raSuccess) : 0.0;
   const double logPdr =
       (all.dataTx > 0) ? (static_cast<double> (all.dataRx) / static_cast<double> (all.dataTx)) : 0.0;
 
+  std::string failureClass = "ok";
+  if (g_ulOffered > 0 && g_ulDelivered == 0)
+    {
+      if (all.raSuccess == 0 && all.raFail > 0)
+        {
+          failureClass = "ra_fail";
+        }
+      else if (errorModel && (dataBlerFloor > 0.0 || ctrlErrorFloor > 0.0))
+        {
+          failureClass = "radio_fail";
+        }
+      else if (all.raSuccess > 0)
+        {
+          failureClass = "midsize_undelivered";
+        }
+      else
+        {
+          failureClass = "undelivered";
+        }
+    }
+  else if (forceResumeNeighbor)
+    {
+      failureClass = retrieveResumeContext ? "neighbour_retrieve" : "neighbour_setup";
+    }
+  else if (pdr < 1.0 && g_ulOffered > 0)
+    {
+      failureClass = errorModel ? "radio_partial" : "partial_delivery";
+    }
+
   std::ofstream kpi (kpiPath);
   kpi << "num_ue_eval,num_outdoor,num_indoor,num_deep,num_enb,enb_dist_m,cell_size_m,enb_height_m,"
          "environment,line_of_sight,ul_offered,ul_delivered,pdr,data_tx_log,data_rx_log,log_pdr,"
-         "ra_success,ra_fail,mean_ra_delay_ms,mean_energy_spent_J,ce0,ce1,ce2,ce_other,wall_s,logdir\n";
+         "ra_success,ra_fail,mean_ra_delay_ms,mean_energy_spent_J,ce0,ce1,ce2,ce_other,wall_s,logdir,"
+         "ce_level_cli,error_model,data_bler_floor,ctrl_error_floor,force_resume_neighbor,"
+         "retrieve_resume_context,ciot,edt,pur,rai,failure_class\n";
   kpi << numUeEval << "," << numOutdoor << "," << numIndoor << "," << numDeep << "," << numEnb
       << "," << enbDist << "," << cellSize << "," << enbHeight << "," << environment << ","
       << (lineOfSight ? 1 : 0) << "," << g_ulOffered << "," << g_ulDelivered << ","
       << std::setprecision (8) << pdr << "," << all.dataTx << "," << all.dataRx << "," << logPdr
       << "," << all.raSuccess << "," << all.raFail << "," << meanRaMs << "," << meanJ << "," << ce0
-      << "," << ce1 << "," << ce2 << "," << ceOther << "," << wallSeconds << "," << logdir << "\n";
+      << "," << ce1 << "," << ce2 << "," << ceOther << "," << wallSeconds << "," << logdir << ","
+      << ceLevelCli << "," << (errorModel ? 1 : 0) << "," << dataBlerFloor << "," << ctrlErrorFloor
+      << "," << (forceResumeNeighbor ? 1 : 0) << "," << (retrieveResumeContext ? 1 : 0) << ","
+      << (ciot ? 1 : 0) << "," << (edt ? 1 : 0) << "," << (pur ? 1 : 0) << "," << (rai ? 1 : 0)
+      << "," << failureClass << "\n";
   kpi.close ();
   std::cout << "KPI_CSV=" << kpiPath << std::endl;
+  std::cout << "FAILURE_CLASS=" << failureClass << std::endl;
 
   std::string perCellPath = kpiPath;
   const auto slash = perCellPath.find_last_of ("/\\");
@@ -501,17 +711,33 @@ InstallUlClient (ApplicationContainer& clientApps,
                  Time start,
                  const std::string& trafficProfile,
                  uint32_t packetsPerSession,
-                 Time burstGap)
+                 Time burstGap,
+                 const std::string& appAckMode)
 {
-  if (trafficProfile == "multi" || trafficProfile == "burst")
+  if (trafficProfile == "multi" || trafficProfile == "burst" || appAckMode == "none")
     {
+      // Session app is UL-only (non-ACK). Also used when appAckMode=none for single/periodic.
       Ptr<NbIotSessionTrafficApp> app = CreateObject<NbIotSessionTrafficApp> ();
+      uint32_t pps = packetsPerSession;
+      Time gap = burstGap;
+      Time period = sessionPeriod;
+      uint32_t maxSessions = 0;
+      if (appAckMode == "none" && trafficProfile == "single")
+        {
+          pps = 1;
+          maxSessions = 1;
+        }
+      else if (trafficProfile != "multi" && trafficProfile != "burst")
+        {
+          pps = 1;
+          maxSessions = (trafficProfile == "single") ? 1 : 0;
+        }
       app->Configure (InetSocketAddress (remoteHostAddr, ulPort),
                       packetsize,
-                      packetsPerSession,
-                      burstGap,
-                      sessionPeriod,
-                      0);
+                      pps,
+                      gap,
+                      period,
+                      maxSessions);
       ue->AddApplication (app);
       app->SetStartTime (start);
       clientApps.Add (app);
@@ -559,6 +785,7 @@ main (int argc, char *argv[])
   bool edt = false;
   bool pur = false;
   bool rai = false;
+  bool asRai = false; // AS RAI (zero BSR after the last DRB PDU), needs rai
   Time dataInactivityTimer = Seconds (10);
   std::string trafficProfile = "periodic"; // single | periodic | multi | burst
   uint32_t packetsPerSession = 5;
@@ -585,6 +812,23 @@ main (int argc, char *argv[])
   uint32_t numEnb = 1;
   double enbDist = 500.0; // inter-site distance for numEnb>=2 [m]
   bool forceResumeNeighbor = false; // P6.3: re-camp onto neighbour → Setup fallback
+  bool retrieveResumeContext = false; // P6.4: Retrieve UE Context instead of Setup fallback
+  int ceLevel = -1; // -1 auto RSRP; 0/1/2 force CE
+  bool enableEdrx = true;
+  bool enablePsm = true;
+  Time edrxCycle = MilliSeconds (2560); // LteUeMac::PagingCycle
+  Time ptw = MilliSeconds (8); // LteUeMac::PoListenDuration
+  std::string appAckMode = "echo"; // echo | none
+  Time appAckDelay = Seconds (0);
+  Time sgiDelay = MilliSeconds (10);
+  Time purAckAirDelay = MilliSeconds (4);
+  Time raiReleaseDelay = MilliSeconds (10);
+  // 0 = first UL is uniform in the cohort window (legacy). Non-zero pins packet 1
+  // at that time, then periodic packets at +interval (e.g. 60s and 12 h).
+  Time appStartTime = Seconds (0);
+  // Random first-UL start must leave room for access + Connected tail before Stop.
+  // Negative = auto (dataInactivityTimer + 20 s); 0 = old behaviour (whole window).
+  Time startGuard = Seconds (-1);
   // Command line arguments
   CommandLine cmd (__FILE__);
   cmd.AddValue ("simTime", "Total duration of the simulation (use Days/Years for long campaigns)", simTime);
@@ -597,6 +841,9 @@ main (int argc, char *argv[])
   cmd.AddValue ("forceResumeNeighbor",
                 "P6.3: after suspend attach, re-camp each UE onto the other eNB (requires numEnb>=2)",
                 forceResumeNeighbor);
+  cmd.AddValue ("retrieveResumeContext",
+                "P6.4: on neighbour ResumeRequest, retrieve parked AS context (vs Setup fallback)",
+                retrieveResumeContext);
   cmd.AddValue ("enbHeight", "eNB antenna height for Winner+ [m] (1…300)", enbHeight);
   cmd.AddValue ("heightOutdoor", "UE height App A outdoor [m]", heightOutdoor);
   cmd.AddValue ("heightIndoor", "UE height App B indoor (0 → indoor atten) [m]", heightIndoor);
@@ -625,7 +872,7 @@ main (int argc, char *argv[])
   cmd.AddValue ("sparsePhyClock", "Pause 1ms PHY ticks in PSM/eDRX (needed for year-scale)", sparsePhyClock);
   cmd.AddValue ("stopFactor", "Simulator::Stop = stopFactor*simTime (default 3)", stopFactor);
   cmd.AddValue ("dataInactivityTimer",
-                "Connected-mode data inactivity before RRC suspend (1ms…180s; default 10s)",
+                "Connected-mode data inactivity before RRC suspend (0=suspend at once after EDT/Resume; default 10s)",
                 dataInactivityTimer);
   cmd.AddValue ("enableCdrx",
                 "P2.5: enable connected DRX energy duty-cycle (TS 36.321 §5.7)",
@@ -637,6 +884,25 @@ main (int argc, char *argv[])
   cmd.AddValue ("edt", "Early Data Transmission",edt);
   cmd.AddValue ("pur", "Preconfigured Uplink Resource (TS 36.331 §5.3.3.1c)", pur);
   cmd.AddValue ("rai", "Release Assistance Indication (early suspend after UL)", rai);
+  cmd.AddValue ("asRai", "AS RAI via zero BSR after DRB data (TS 36.321 Rel-14); requires rai", asRai);
+  cmd.AddValue ("ceLevel", "Force CE level: -1=auto RSRP, 0/1/2=force CE0/CE1/CE2", ceLevel);
+  cmd.AddValue ("enableEdrx", "Enable UE eDRX sleep path (LteUeRrc::eDRX)", enableEdrx);
+  cmd.AddValue ("enablePsm", "Enable UE PSM sleep path (LteUeRrc::PSM)", enablePsm);
+  cmd.AddValue ("edrxCycle", "eDRX / paging cycle (LteUeMac::PagingCycle)", edrxCycle);
+  cmd.AddValue ("ptw", "PO listen / PTW-scale duration (LteUeMac::PoListenDuration)", ptw);
+  cmd.AddValue ("appAckMode", "Application ACK: echo (wait for server reply) | none (UL-only)",
+                appAckMode);
+  cmd.AddValue ("appAckDelay", "App-server processing delay before echo reply", appAckDelay);
+  cmd.AddValue ("sgiDelay", "PGW↔app-server P2P delay", sgiDelay);
+  cmd.AddValue ("purAckAirDelay", "PUR ACK air delay (LteEnbRrc::PurAckAirDelay)", purAckAirDelay);
+  cmd.AddValue ("raiReleaseDelay", "RAI suspend delay (LteEnbRrc::RaiReleaseDelay)", raiReleaseDelay);
+  cmd.AddValue ("appStartTime",
+                "First UL packet time. 0 = random in the cohort window; e.g. 60s then +interval",
+                appStartTime);
+  cmd.AddValue ("startGuard",
+                "Single-window runs: latest random start = simTime - startGuard "
+                "(negative = auto: dataInactivityTimer + 20 s; 0 = whole window)",
+                startGuard);
   cmd.Parse (argc, argv);
   ConfigStore inputConfig;
   inputConfig.ConfigureDefaults ();
@@ -707,8 +973,31 @@ main (int argc, char *argv[])
   Config::SetDefault ("ns3::LteUeRrc::CdrxInactivityTimer", TimeValue (cdrxInactivityTimer));
   Config::SetDefault ("ns3::LteEnbRrc::EnablePur", BooleanValue (pur));
   Config::SetDefault ("ns3::LteEnbRrc::EnableRai", BooleanValue (rai));
+  Config::SetDefault ("ns3::LteEnbRrc::EnableResumeContextRetrieve", BooleanValue (retrieveResumeContext));
   Config::SetDefault ("ns3::LteUeRrc::EnablePur", BooleanValue (pur));
   Config::SetDefault ("ns3::LteUeRrc::EnableRai", BooleanValue (rai));
+  Config::SetDefault ("ns3::LteUeMac::EnableAsRai", BooleanValue (rai && asRai));
+  Config::SetDefault ("ns3::LteUeRrc::eDRX", BooleanValue (enableEdrx));
+  Config::SetDefault ("ns3::LteUeRrc::PSM", BooleanValue (enablePsm));
+  Config::SetDefault ("ns3::LteUeMac::PagingCycle", TimeValue (edrxCycle));
+  Config::SetDefault ("ns3::LteUeMac::PoListenDuration", TimeValue (ptw));
+  Config::SetDefault ("ns3::LteUeMac::ForcedCeLevel", IntegerValue (ceLevel));
+  // A forced CE level applies to the whole session, not only to random access.
+  Config::SetDefault ("ns3::LteEnbMac::NbCeLinkFromAccess", BooleanValue (ceLevel >= 0));
+  Config::SetDefault ("ns3::LteEnbRrc::PurAckAirDelay", TimeValue (purAckAirDelay));
+  Config::SetDefault ("ns3::LteEnbRrc::RaiReleaseDelay", TimeValue (raiReleaseDelay));
+  if (ceLevel < -1 || ceLevel > 2)
+    {
+      NS_FATAL_ERROR ("ceLevel must be -1 (auto) or 0/1/2, got " << ceLevel);
+    }
+  if (ptw >= edrxCycle)
+    {
+      NS_FATAL_ERROR ("ptw (PoListenDuration) must be shorter than edrxCycle (PagingCycle)");
+    }
+  if (appAckMode != "echo" && appAckMode != "none")
+    {
+      NS_FATAL_ERROR ("appAckMode must be echo|none, got " << appAckMode);
+    }
   if (cdrxOnDuration >= cdrxCycle)
     {
       NS_FATAL_ERROR ("cdrxOnDuration must be shorter than cdrxCycle");
@@ -739,7 +1028,15 @@ main (int argc, char *argv[])
             << "m environment=" << environment << " los=" << lineOfSight
             << " outdoor/indoor/deep=" << num_ues_app_a << "/" << num_ues_app_b << "/"
             << num_ues_app_c << " cohorts=" << nCohorts << " ciot=" << ciot << " edt=" << edt
-            << " pur=" << pur << " rai=" << rai << std::endl;
+            << " pur=" << pur << " rai=" << rai << " appStartTime=";
+  if (appStartTime.IsZero ())
+    {
+      std::cout << "random" << std::endl;
+    }
+  else
+    {
+      std::cout << appStartTime.GetSeconds () << "s" << std::endl;
+    }
 
   Ptr<Node> pgw = epcHelper->GetPgwNode ();
    // Create a single RemoteHost
@@ -753,7 +1050,7 @@ main (int argc, char *argv[])
   PointToPointHelper p2ph;
   p2ph.SetDeviceAttribute ("DataRate", DataRateValue (DataRate ("100Gb/s")));
   p2ph.SetDeviceAttribute ("Mtu", UintegerValue (1500));
-  p2ph.SetChannelAttribute ("Delay", TimeValue (MilliSeconds (10)));
+  p2ph.SetChannelAttribute ("Delay", TimeValue (sgiDelay));
   NetDeviceContainer internetDevices = p2ph.Install (pgw, remoteHost);
   Ipv4AddressHelper ipv4h;
   ipv4h.SetBase ("1.0.0.0", "255.0.0.0");
@@ -919,11 +1216,32 @@ main (int argc, char *argv[])
     {
       const bool evalCohort = singleWindow || (cohort == 1);
       const double tLo = singleWindow ? 0.05 : (cohort * tWin);
-      const double tHi = singleWindow ? tWin : ((cohort + 1) * tWin);
+      double tHi = singleWindow ? tWin : ((cohort + 1) * tWin);
+      if (singleWindow)
+        {
+          const double guard = startGuard.IsNegative ()
+                                   ? (dataInactivityTimer + Seconds (20)).GetSeconds ()
+                                   : startGuard.GetSeconds ();
+          // keep at least 1 s of window for the random start
+          tHi = std::max (tLo + 1.0, tWin - guard);
+        }
       for (uint32_t local = 0; local < ues_to_consider; ++local)
         {
           const uint32_t i = cohort * ues_to_consider + local;
-          Time access = Seconds (RaUeUniformVariable->GetValue (tLo, std::max (tLo + 1e-9, tHi)));
+          Time access;
+          if (appStartTime.IsZero ())
+            {
+              access = Seconds (RaUeUniformVariable->GetValue (tLo, std::max (tLo + 1e-9, tHi)));
+            }
+          else
+            {
+              access = appStartTime + MilliSeconds (local);
+              if (access >= simTime * stopFactor)
+                {
+                  NS_FATAL_ERROR ("appStartTime=" << appStartTime.GetSeconds ()
+                                                  << "s is not before Simulator::Stop");
+                }
+            }
           lteHelper->AttachSuspendedToClosestEnb (ueLteDevs.Get (i), enbLteDevs);
 
           Ptr<LteUeNetDevice> ueLteDevice = ueLteDevs.Get (i)->GetObject<LteUeNetDevice> ();
@@ -960,11 +1278,25 @@ main (int argc, char *argv[])
             }
 
           ++ulPort;
-          UdpEchoServerHelper server (ulPort);
-          serverApps.Add (server.Install (remoteHost));
-          Ptr<Application> srv = serverApps.Get (serverApps.GetN () - 1);
-          srv->SetStartTime (access);
-          srv->TraceConnectWithoutContext ("Rx", MakeCallback (&CountUlDelivered));
+          // Bind the server before the first UL when start time is pinned.
+          const Time serverStart = appStartTime.IsZero () ? access : Seconds (0);
+          if (appAckMode == "echo")
+            {
+              Ptr<NbIotDelayedEchoServer> echo = CreateObject<NbIotDelayedEchoServer> ();
+              echo->Configure (ulPort, appAckDelay);
+              remoteHost->AddApplication (echo);
+              echo->SetStartTime (serverStart);
+              serverApps.Add (echo);
+            }
+          else
+            {
+              PacketSinkHelper sink ("ns3::UdpSocketFactory",
+                                     InetSocketAddress (Ipv4Address::GetAny (), ulPort));
+              ApplicationContainer sunk = sink.Install (remoteHost);
+              sunk.Get (0)->SetStartTime (serverStart);
+              sunk.Get (0)->TraceConnectWithoutContext ("Rx", MakeCallback (&CountUlDelivered));
+              serverApps.Add (sunk);
+            }
 
           uint32_t packetsize = packetsize_app_c;
           Time interval = packetinterval_app_c;
@@ -979,12 +1311,13 @@ main (int argc, char *argv[])
               interval = packetinterval_app_b;
             }
           InstallUlClient (clientApps, ueNodes.Get (i), remoteHostAddr, ulPort, packetsize, interval,
-                           access, trafficProfile, packetsPerSession, burstGap);
+                           access, trafficProfile, packetsPerSession, burstGap, appAckMode);
         }
     }
 
-  // P6.3: after suspend attach completes (~20 ms), re-camp onto the other eNB.
-  // AS context stays on the original cell → neighbour ResumeRequest uses Setup fallback.
+  // P6.3/P6.4: after suspend attach completes (~20 ms), re-camp onto the other eNB.
+  // Default: AS context stays on the home cell → neighbour ResumeRequest uses Setup fallback.
+  // With retrieveResumeContext: neighbour pulls parked context and resumes.
   if (forceResumeNeighbor)
     {
       for (uint32_t i = 0; i < ueLteDevs.GetN (); ++i)
@@ -1113,7 +1446,9 @@ main (int argc, char *argv[])
       WriteKpiSummary (logdir, kpiPath, static_cast<uint32_t> (ues_to_consider), cellsize, enbHeight,
                        environment, lineOfSight, static_cast<uint32_t> (num_ues_app_a),
                        static_cast<uint32_t> (num_ues_app_b), static_cast<uint32_t> (num_ues_app_c),
-                       elapsed_seconds.count (), numEnb, (numEnb >= 2 ? enbDist : 0.0));
+                       elapsed_seconds.count (), numEnb, (numEnb >= 2 ? enbDist : 0.0), ceLevel,
+                       errorModel, dataBlerFloor, ctrlErrorFloor, forceResumeNeighbor,
+                       retrieveResumeContext, ciot, edt, pur, rai);
     }
   return 0;
 }

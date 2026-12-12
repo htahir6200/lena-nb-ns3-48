@@ -1254,7 +1254,13 @@ LteHelper::ForceCampSuspendedOnEnb (Ptr<NetDevice> ueDevice, Ptr<NetDevice> targ
       ueMm->SetPosition (p);
     }
 
-  ueRrc->SetAttribute ("EnablePur", BooleanValue (false));
+  // Without P6.4 retrieve, PUR on the neighbour has no local context — disable.
+  BooleanValue retrieve;
+  enbRrc->GetAttribute ("EnableResumeContextRetrieve", retrieve);
+  if (!retrieve.Get ())
+    {
+      ueRrc->SetAttribute ("EnablePur", BooleanValue (false));
+    }
 
   std::cout << "P6.3_FORCE_CAMP imsi=" << ueRrc->GetImsi () << " resumeId=" << resumeId
             << " -> cell=" << enbLteDevice->GetCellId () << std::endl;

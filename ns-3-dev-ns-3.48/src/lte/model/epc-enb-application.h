@@ -110,6 +110,11 @@ public:
    */
   EpcEnbS1SapProvider* GetS1SapProvider ();
 
+  /**
+   * P6.4: move parked S1 resume maps to a peer eNB application.
+   */
+  void TransferParkedResume (uint64_t resumeId, Ptr<EpcEnbApplication> dst);
+
   /** 
    * Set the MME side of the S1-AP SAP 
    * 

@@ -20,6 +20,7 @@
 
 
 #include "nb-iot-amc.h"
+#include "ns3/abort.h"
 #include <fstream>
 #include <cmath>
 
@@ -31,8 +32,13 @@ NbiotAmc::NbiotAmc ()
 
   std::ifstream npusch_file ("src/lte/csv/clean_NPUSCH_100_TRBlks.csv");
   std::ifstream npdsch_file ("src/lte/csv/clean_NPDSCH_100_TRBlks.csv");
+  NS_ABORT_MSG_IF (!npusch_file.is_open () || !npdsch_file.is_open (),
+                   "NbiotAmc: src/lte/csv/clean_NP{U,D}SCH_100_TRBlks.csv not found; "
+                   "run from the ns-3 root directory");
   m_npusch_params = readNpuschCSV (npusch_file);
   m_npdsch_params = readNpdschCSV (npdsch_file);
+  NS_ABORT_MSG_IF (m_npusch_params.measurements.empty () || m_npdsch_params.standalone.empty (),
+                   "NbiotAmc: empty NPUSCH/NPDSCH tables");
   m_r13 = true;
   m_highestmcl = m_npdsch_params.standalone.begin ()->Pathloss;
   m_lowestmcl = m_npdsch_params.standalone.begin ()->Pathloss;

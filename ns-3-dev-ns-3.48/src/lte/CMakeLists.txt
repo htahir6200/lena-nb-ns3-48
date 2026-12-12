@@ -284,6 +284,7 @@ set(header_files
     model/lte-ue-rrc.h
     model/lte-vendor-specific-parameters.h
     model/nb-iot-amc.h
+    model/nb-iot-rai-tag.h
     model/nb-iot-buffer-status-report-tag.h
     model/nb-iot-data-volume-and-power-headroom-tag.h
     model/nb-iot-energy.h

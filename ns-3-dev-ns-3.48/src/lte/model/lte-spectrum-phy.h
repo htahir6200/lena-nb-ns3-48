@@ -80,6 +80,7 @@ struct tbInfo_t
   bool downlink; ///< whether is downlink
   bool corrupt; ///< whether is corrupt
   bool harqFeedbackSent; ///< is HARQ feedback sent
+  Time registeredAt; ///< time AddExpectedTb was called (NB-IoT: data may start ms later)
 };
 
 typedef std::map<TbId_t, tbInfo_t> expectedTbs_t; ///< expectedTbs_t typedef

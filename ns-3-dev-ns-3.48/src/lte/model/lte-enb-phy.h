@@ -580,9 +580,9 @@ private:
   TracedCallback<PhyTransmissionStatParameters> m_dlPhyTransmission;
 
   bool m_legacy_lte = false; // No NB-IoT
-  bool m_sib1NbPeriod; // No NB-IoT
+  bool m_sib1NbPeriod{false}; // No NB-IoT
   uint8_t m_mibNbRepetitionsCounter;
-  uint8_t m_sib1NbRepetitions;
+  uint8_t m_sib1NbRepetitions{0};
   std::vector<int> m_controlmessagescount;
 
   // P3 sparse clock (paused while no UE needs the air interface)

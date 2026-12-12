@@ -97,6 +97,7 @@ public:
   virtual void NotifyConnectionSuccessful ();
   virtual double GetRSRP();
   virtual void SendHarqAckResponse(bool ack);
+  virtual void SendHarqAckResponseForRnti (bool ack, uint16_t rnti);
 
 private:
   LteUePhy* m_phy; ///< the Phy
@@ -141,6 +142,12 @@ double UeMemberLteUePhySapProvider::GetRSRP()
 
 void UeMemberLteUePhySapProvider::SendHarqAckResponse(bool ack){
   m_phy->DoSendHarqResponse(ack);
+}
+
+void
+UeMemberLteUePhySapProvider::SendHarqAckResponseForRnti (bool ack, uint16_t rnti)
+{
+  m_phy->DoSendHarqResponseForRnti (ack, rnti);
 }
 
 ////////////////////////////////////////
@@ -545,6 +552,22 @@ LteUePhy::SetSubChannelsForTransmission (std::vector <int> mask)
 {
   NS_LOG_FUNCTION (this);
 
+  // Grants built with LTE-style RB offsets (e.g. several Msg3 grants in one RAR window)
+  // can index past the NB-IoT uplink bandwidth (1 PRB); writing the PSD for such an index
+  // overflows the SpectrumValue. Keep the mask inside [0, m_ulBandwidth).
+  if (m_ulBandwidth > 0)
+    {
+      std::vector<int> inRange;
+      for (int rb : mask)
+        {
+          const int folded = rb % static_cast<int> (m_ulBandwidth);
+          if (std::find (inRange.begin (), inRange.end (), folded) == inRange.end ())
+            {
+              inRange.push_back (folded);
+            }
+        }
+      mask = inRange;
+    }
   m_subChannelsForTransmission = mask;
 
   Ptr<SpectrumValue> txPsd = CreateTxPowerSpectralDensity ();
@@ -1005,6 +1028,15 @@ LteUePhy::ReportUeMeasurements ()
                          << " (nSamples " << (uint16_t)(*it).second.rsrqNum << ")"
                          << " ComponentCarrierID " << (uint16_t)m_componentCarrierId);
 
+      // Keep the serving-cell average after the map is cleared below: random access that
+      // starts right after a report (no PSS sample yet in the new filter period) must use
+      // the last NRSRP, not the -140 dBm default (which forces CE2 on a strong-signal UE).
+      if ((*it).first == m_cellId && (*it).second.rsrpNum > 0 && std::isfinite (avg_rsrp))
+        {
+          m_lastServingRsrpDbm = avg_rsrp;
+          m_lastServingRsrpValid = true;
+        }
+
       LteUeCphySapUser::UeMeasurementsElement newEl;
       newEl.m_cellId = (*it).first;
       newEl.m_rsrp = avg_rsrp;
@@ -1399,9 +1431,17 @@ void LteUePhy::AddNbiotExpectedTb(){
 }
 
 void LteUePhy::DoSendHarqResponse(bool ack){
+  DoSendHarqResponseForRnti (ack, m_rnti);
+}
+
+void
+LteUePhy::DoSendHarqResponseForRnti (bool ack, uint16_t rnti)
+{
+  // The HARQ-ACK belongs to the C-RNTI that received the NPDSCH. For the PDU that carries
+  // RRC Release the C-RNTI is already released when the HARQ-ACK resource comes up.
   Ptr<DlHarqFeedbackNbiotControlMessage> msg = Create<DlHarqFeedbackNbiotControlMessage>();
   msg->SetAcknowledgement(ack);
-  msg->SetRnti(m_rnti);
+  msg->SetRnti(rnti);
   m_controlMessagesQueue.at(0).push_back(msg);
 }
 

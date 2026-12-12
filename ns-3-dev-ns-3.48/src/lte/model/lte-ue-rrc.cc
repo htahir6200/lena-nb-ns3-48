@@ -27,6 +27,8 @@
  */
 
 #include "lte-ue-rrc.h"
+#include "nb-iot-amc.h"
+#include "nb-iot-rai-tag.h"
 #include "lte-enb-phy.h"
 
 #include <ns3/fatal-error.h>
@@ -157,6 +159,7 @@ static const std::string g_ueRrcStateName[LteUeRrc::NUM_STATES] =
   "CONNECTED_REESTABLISHING",
   "IDLE_SUSPEND_EDRX",
   "IDLE_SUSPEND_PSM",
+  "CONNECTED_TAU",
   "IDLE_EARLY_DATA_TRANSMISSION"
 };
 
@@ -367,6 +370,11 @@ LteUeRrc::GetTypeId (void)
                    "If true, use PUR for UL from RRC suspend (TS 36.331 §5.3.3.1c).",
                    BooleanValue (false),
                    MakeBooleanAccessor (&LteUeRrc::m_enablePur),
+                   MakeBooleanChecker ())
+    .AddAttribute ("LogEnergyTimeline",
+                   "Write every energy-state transition to EnergyTimeline.csv (analysis only).",
+                   BooleanValue (false),
+                   MakeBooleanAccessor (&LteUeRrc::m_logEnergyTimeline),
                    MakeBooleanChecker ())
     .AddAttribute ("EnableRai",
                    "If true, set RAI on resume-complete / PUR UL.",
@@ -975,7 +983,8 @@ LteUeRrc::FinishTauStub ()
     }
   else
     {
-      DoNotifyEnergyState (NbiotEnergyModel::PowerState::RRC_CONNECTED_IDLE);
+      // Neither eDRX nor PSM: RRC idle with ordinary paging DRX (PagingCycle).
+      SwitchToState (IDLE_SUSPEND_EDRX);
     }
 }
 
@@ -1022,6 +1031,16 @@ LteUeRrc::CompleteMibAcquireForTest ()
 }
 
 void
+LteUeRrc::EndMibAcquireDwell ()
+{
+  NS_LOG_FUNCTION (this);
+  if (DoGetEnergyState () == NbiotEnergyModel::PowerState::RRC_CONNECTED_RECEIVING_NPDSCH)
+    {
+      DoNotifyEnergyState (NbiotEnergyModel::PowerState::RRC_CONNECTED_IDLE);
+    }
+}
+
+void
 LteUeRrc::OnMibAcquireDurationElapsed ()
 {
   NS_LOG_FUNCTION (this);
@@ -1045,6 +1064,7 @@ void
 LteUeRrc::DoSendData (Ptr<Packet> packet, uint8_t bid)
 {
   NS_LOG_FUNCTION (this << packet);
+  m_ueNodeContext = Simulator::GetContext (); // UL data always enters in the UE node's context
 
   if(m_logging){
     LogDataTransmission();
@@ -1598,6 +1618,11 @@ LteUeRrc::DoRecvMasterInformationBlockNb (uint16_t cellId,
   if (m_mibAcquireTimeout.IsPending ())
     {
       m_mibAcquireTimeout.Cancel ();
+      // Post-PSM wake: the DL dwell is billed for MibAcquireDuration, not until the
+      // next energy event (which may be the NPRACH occasion, up to a period later).
+      const Time left = m_mibWakeStart + m_mibAcquireDuration - Simulator::Now ();
+      Simulator::Schedule (left.IsStrictlyPositive () ? left : Time (0),
+                           &LteUeRrc::EndMibAcquireDwell, this);
     }
 
   switch (m_state)
@@ -1785,8 +1810,30 @@ LteUeRrc::DoRecvRrcConnectionSetup (LteRrcSap::RrcConnectionSetup msg)
   NS_LOG_FUNCTION (this << " RNTI " << m_rnti);
   switch (m_state)
     {
+    case IDLE_EARLY_DATA_TRANSMISSION: // EDT fallback (TS 36.331 5.3.3.4): SDU still buffered
     case IDLE_CONNECTING:
       {
+        if (m_state == IDLE_EARLY_DATA_TRANSMISSION)
+          {
+            // The EDT path does not rebind the radio bearers to the new C-RNTI (the
+            // resume path does so on RA success); do it before using them.
+            if (m_srb0 != nullptr)
+              {
+                m_srb0->m_rlc->SetRnti (m_rnti);
+              }
+            if (m_srb1 != nullptr)
+              {
+                m_srb1->m_rlc->SetRnti (m_rnti);
+                m_srb1->m_pdcp->SetRnti (m_rnti);
+              }
+            for (auto& drb : m_drbMap)
+              {
+                drb.second->m_pdcp->SetRnti (m_rnti);
+                drb.second->m_rlc->SetRnti (m_rnti);
+              }
+            // Msg5 (SetupComplete) was not announced to the MAC on the EDT path.
+            m_cmacSapProvider.at (0)->SetMsg5Buffer (kMsg5CompleteMacBytes);
+          }
         // TS 36.331 §5.3.3.4: Setup in response to ResumeRequest → discard AS context / resumeIdentity
         if (m_resumeId != 0)
           {
@@ -1804,8 +1851,8 @@ LteUeRrc::DoRecvRrcConnectionSetup (LteRrcSap::RrcConnectionSetup msg)
         m_rrcSapUser->SendRrcConnectionSetupCompleted (msg2);
         m_asSapUser->NotifyConnectionSuccessful ();
         m_cmacSapProvider.at (0)->NotifyConnectionSuccessful ();
-        // Flush UL buffered during suspend (same as ResumeComplete path).
-        if (!m_packetStored.empty ())
+        // Flush ALL UL SDUs buffered during suspend (a multi-packet wake buffers several).
+        while (!m_packetStored.empty ())
           {
             SendDataNb (m_packetStored.front (), 1);
             m_packetStored.erase (m_packetStored.begin ());
@@ -1833,19 +1880,38 @@ LteUeRrc::DoRecvRrcEarlyDataCompleteNb(NbIotRrcSap::RrcEarlyDataCompleteNb msg){
         m_connectionTimeout.Cancel ();
         // Return to Resume
         m_asSapUser->NotifyConnectionSuspended();
-        //m_asSapUser->NotifyConnectionSuspended();
-        if(m_enableEDRX){
-          SwitchToState(IDLE_SUSPEND_EDRX);
-          // Start EDRX TIMER
-        }  
-        else if(m_enablePSM){
-          //Start PSM Timer
-          SwitchToState(IDLE_SUSPEND_PSM);
-          
+        if (!m_packetStored.empty ())
+          {
+            m_packetStored.erase (m_packetStored.begin ());
+          }
+        EnterIdleSuspend ();
+        if (msg.dedicatedInfoNas != nullptr && msg.dedicatedInfoNas->GetSize() > 0){
+          // The ideal RRC protocol delivers this message in the eNB's event context; the DL
+          // NAS packet must reach the UE node in its own context (Node::ReceiveFromDevice).
+          if (m_ueNodeContext != Simulator::NO_CONTEXT &&
+              Simulator::GetContext () != m_ueNodeContext)
+            {
+              Simulator::ScheduleWithContext (m_ueNodeContext, Seconds (0),
+                                              &LteAsSapUser::RecvData, m_asSapUser,
+                                              msg.dedicatedInfoNas);
+            }
+          else
+            {
+              m_asSapUser->RecvData (msg.dedicatedInfoNas);
+            }
         }
-        if (msg.dedicatedInfoNas->GetSize() > 0){
-          m_asSapUser->RecvData (msg.dedicatedInfoNas);
-        }
+        // SDUs buffered while the EDT procedure was running must not be stranded:
+        // start a new access for the next one (EDT again if it fits the EDT TBS,
+        // otherwise the ordinary resume path).
+        if (!m_packetStored.empty ()
+            && (m_state == IDLE_SUSPEND_PSM || m_state == IDLE_SUSPEND_EDRX))
+          {
+            const uint32_t msg3offset = 5;
+            m_useEdtPreamble =
+                m_edt && (m_packetStored.front ()->GetSize () + msg3offset) * 8 <=
+                             GetEdtTbsBitsForSizeCheck ();
+            FallBackToResumeFromSuspend ("edtRemainder");
+          }
 
       }
       break;
@@ -1904,10 +1970,24 @@ LteUeRrc::DoRecvRrcConnectionResumeNb (NbIotRrcSap::RrcConnectionResumeNb msg)
         }
 
         // TS 36.321 §5.4.8 / 36.300 §7.3b: AS RAI only when no further UL data expected.
-        msg2.rai = m_enableRai && m_packetStored.empty ();
+        // RAI travels in ResumeComplete here, so it may only be set when the last SDU rode
+        // in this message: an SDU handed to the DRB is still in RLC and would be cut off by
+        // the RAI-triggered suspend (the BSR-carried RAI after DRB data is not modelled;
+        // such sessions fall back to the data-inactivity timer).
+        const bool sduPiggybacked =
+            msg2.dedicatedInfoNas != nullptr && msg2.dedicatedInfoNas->GetSize () > 0;
+        msg2.rai = m_enableRai && m_packetStored.empty () && sduPiggybacked
+                   && !NbIotHasMoreDataTag (msg2.dedicatedInfoNas);
         m_rrcSapUser->SendRrcConnectionResumeCompletedNb (msg2);
         m_asSapUser->NotifyConnectionSuccessful ();
         m_cmacSapProvider.at (0)->NotifyConnectionSuccessful ();
+        // Remaining SDUs buffered during suspend go on the DRB now that the UE is
+        // Connected (msg2.rai above was already false because the buffer was not empty).
+        while (!m_packetStored.empty ())
+          {
+            SendDataNb (m_packetStored.front (), 1);
+            m_packetStored.erase (m_packetStored.begin ());
+          }
         // CIoT resume completes RA here (not via Reconfiguration); KPI reads RA.log.
         if (m_logging)
           {
@@ -2088,16 +2168,7 @@ LteUeRrc::DoRecvRrcConnectionReleaseNb (NbIotRrcSap::RrcConnectionReleaseNb msg)
       {
         ConfigurePur (msg.purConfig);
       }
-    //m_asSapUser->NotifyConnectionSuspended();
-    if(m_enableEDRX){
-      SwitchToState(IDLE_SUSPEND_EDRX);
-      // Start EDRX TIMER
-    }  
-    else if(m_enablePSM){
-      //Start PSM Timer
-      SwitchToState(IDLE_SUSPEND_PSM);
-      
-    }
+    EnterIdleSuspend ();
     return;
 
   }
@@ -4322,6 +4393,7 @@ LteUeRrc::SwitchToState (State newState)
       if (IsPsmWakeMibState (oldState))
         {
           DoNotifyEnergyState (NbiotEnergyModel::PowerState::RRC_CONNECTED_RECEIVING_NPDSCH);
+          m_mibWakeStart = Simulator::Now ();
           m_mibAcquireCount++;
           if (m_mibAcquireTimeout.IsPending ())
             {
@@ -4356,6 +4428,15 @@ LteUeRrc::SwitchToState (State newState)
     case CONNECTED_REESTABLISHING:
       break;
     case IDLE_SUSPEND_EDRX:
+      ReleaseCellRntiOnSuspend (oldState);
+      if (m_eDrxTimeout.IsPending ())
+        {
+          m_eDrxTimeout.Cancel ();
+        }
+      if (m_psmTimeout.IsPending ())
+        {
+          m_psmTimeout.Cancel ();
+        }
       if(oldState != IDLE_SUSPEND_EDRX){
         for (uint16_t i = 0; i < m_numberOfComponentCarriers; i++)
           {
@@ -4368,11 +4449,14 @@ LteUeRrc::SwitchToState (State newState)
       }
       if(m_enablePSM){
         m_eDrxTimeout = Simulator::Schedule(m_t3324, &LteUeRrc::SwitchToState, this, IDLE_SUSPEND_PSM);
-        for (uint16_t i = 0; i < m_numberOfComponentCarriers; i++)
+        if (oldState == IDLE_SUSPEND_EDRX)
           {
-            if (m_cmacSapProvider.at(i))
+            for (uint16_t i = 0; i < m_numberOfComponentCarriers; i++)
               {
-                m_cmacSapProvider.at(i)->NotifyEdrx();
+                if (m_cmacSapProvider.at(i))
+                  {
+                    m_cmacSapProvider.at(i)->NotifyEdrx();
+                  }
               }
           }
       }else{
@@ -4380,7 +4464,16 @@ LteUeRrc::SwitchToState (State newState)
       }
       break;
     case IDLE_SUSPEND_PSM:
+      ReleaseCellRntiOnSuspend (oldState);
       // Move from eDRX to PSM (or enter PSM directly)
+      if (m_eDrxTimeout.IsPending ())
+        {
+          m_eDrxTimeout.Cancel ();
+        }
+      if (m_psmTimeout.IsPending ())
+        {
+          m_psmTimeout.Cancel ();
+        }
       if(oldState != IDLE_SUSPEND_PSM){
         for (uint16_t i = 0; i < m_numberOfComponentCarriers; i++)
           {
@@ -4391,10 +4484,11 @@ LteUeRrc::SwitchToState (State newState)
           }
         DoNotifyEnergyState(NbiotEnergyModel::PowerState::RRC_SUSPENDED_PSM);
       }
-      if(oldState == IDLE_SUSPEND_EDRX){
-        m_psmTimeout = Simulator::Schedule(m_t3412-m_t3324, &LteUeRrc::SwitchToState, this, CONNECTED_TAU);
-      }else{
-        m_psmTimeout = Simulator::Schedule(m_t3412, &LteUeRrc::SwitchToState, this, CONNECTED_TAU);
+      {
+        Time psmLeft = (oldState == IDLE_SUSPEND_EDRX && m_t3412 > m_t3324)
+                           ? (m_t3412 - m_t3324)
+                           : m_t3412;
+        m_psmTimeout = Simulator::Schedule(psmLeft, &LteUeRrc::SwitchToState, this, CONNECTED_TAU);
       }
       break;
     case CONNECTED_TAU:
@@ -4641,11 +4735,41 @@ LteUeRrc::StartCdrxForTest ()
 
 void 
 LteUeRrc::DoNotifyEnergyState(NbiotEnergyModel::PowerState state){
-  m_energyModel.DoNotifyStateChange(state);
-  // After connected activity settles to idle, arm cDRX inactivity (TS 36.321).
-  if (state == NbiotEnergyModel::PowerState::RRC_CONNECTED_IDLE &&
-      m_enableCdrx && m_state == CONNECTED_NORMALLY && !m_cdrxActive)
+  // MAC schedules "back to CONNECTED_IDLE" a few ms ahead (end of NPRACH, NPUSCH F2,
+  // NPDSCH). If the RRC has meanwhile suspended the UE (release received), that
+  // event must not pull the UE out of its idle sleep state.
+  if (state == NbiotEnergyModel::PowerState::RRC_CONNECTED_IDLE && !m_purInProgress)
     {
+      if (m_state == IDLE_SUSPEND_EDRX)
+        {
+          state = NbiotEnergyModel::PowerState::RRC_SUSPENDED_EDRX;
+        }
+      else if (m_state == IDLE_SUSPEND_PSM)
+        {
+          state = NbiotEnergyModel::PowerState::RRC_SUSPENDED_PSM;
+        }
+    }
+  m_energyModel.DoNotifyStateChange(state);
+  // Optional per-transition timeline (analysis only; does not affect the simulation).
+  if (m_logging && m_logEnergyTimeline)
+    {
+      std::ofstream tl ((m_logdir + "EnergyTimeline.csv").c_str (), std::ios_base::app);
+      tl << m_imsi << "," << Simulator::Now ().GetMicroSeconds () << "," << static_cast<int> (state) << "\n";
+    }
+  // drx-InactivityTimer (TS 36.321 5.7) restarts on scheduled data, not on PDCCH
+  // monitoring. Search-space ends also return to RRC_CONNECTED_IDLE; restarting the timer
+  // there (every search-space period) kept any timer longer than that from expiring.
+  using Ps = NbiotEnergyModel::PowerState;
+  if (state == Ps::RRC_CONNECTED_SENDING_NPUSCH || state == Ps::RRC_CONNECTED_SENDING_NPUSCH_F2
+      || state == Ps::RRC_CONNECTED_RECEIVING_NPDSCH)
+    {
+      m_cdrxDataSinceArm = true;
+    }
+  // After connected activity settles to idle, arm cDRX inactivity.
+  if (state == Ps::RRC_CONNECTED_IDLE && m_enableCdrx && m_state == CONNECTED_NORMALLY
+      && !m_cdrxActive && (m_cdrxDataSinceArm || !m_cdrxInactivityEvent.IsPending ()))
+    {
+      m_cdrxDataSinceArm = false;
       ArmCdrxInactivityTimer ();
     }
 }
@@ -4673,15 +4797,58 @@ void LteUeRrc::AttachSuspendedNb(uint64_t resumeId, uint16_t cellid, uint32_t dl
 NbiotEnergyModel::PowerState
 LteUeRrc::GetSuspendEnergyState () const
 {
-  if (m_enablePSM)
-    {
-      return NbiotEnergyModel::PowerState::RRC_SUSPENDED_PSM;
-    }
+  // First suspend state is eDRX (T3324); PSM follows when T3324 expires.
   if (m_enableEDRX)
     {
       return NbiotEnergyModel::PowerState::RRC_SUSPENDED_EDRX;
     }
-  return NbiotEnergyModel::PowerState::RRC_CONNECTED_IDLE;
+  if (m_enablePSM)
+    {
+      return NbiotEnergyModel::PowerState::RRC_SUSPENDED_PSM;
+    }
+  // Neither eDRX nor PSM: idle-mode paging DRX (same light-sleep state).
+  return NbiotEnergyModel::PowerState::RRC_SUSPENDED_EDRX;
+}
+
+void
+LteUeRrc::ReleaseCellRntiOnSuspend (State oldState)
+{
+  // The C-RNTI is released with the connection (TS 36.331): a suspended UE must not keep
+  // matching DCIs or RRC messages that the eNB now addresses to another UE with the same
+  // RNTI. A new (temporary) C-RNTI is assigned by the next random-access response.
+  if (oldState == IDLE_SUSPEND_EDRX || oldState == IDLE_SUSPEND_PSM)
+    {
+      return;
+    }
+  m_rnti = 0;
+  // PHY: an RNTI the eNB never allocates here (RNTI 0 is used by broadcast/RA DCIs, so it
+  // would make the PHY accept them). Restored by the next random-access response.
+  const uint16_t kNoCrnti = 0xFFFD;
+  for (uint16_t i = 0; i < m_cphySapProvider.size (); i++)
+    {
+      m_cphySapProvider.at (i)->SetRnti (kNoCrnti);
+    }
+}
+
+void
+LteUeRrc::EnterIdleSuspend ()
+{
+  NS_LOG_FUNCTION (this);
+  if (m_enableEDRX)
+    {
+      SwitchToState (IDLE_SUSPEND_EDRX);
+    }
+  else if (m_enablePSM)
+    {
+      SwitchToState (IDLE_SUSPEND_PSM);
+    }
+  else
+    {
+      // Neither eDRX nor PSM negotiated: the UE is still released to RRC idle and
+      // monitors paging with the ordinary DRX cycle (PagingCycle, TS 36.304), not the
+      // connected-mode search space.
+      SwitchToState (IDLE_SUSPEND_EDRX);
+    }
 }
 
 uint16_t
@@ -4702,6 +4869,11 @@ bool
 LteUeRrc::IsPurTimingAndRsrpValid () const
 {
   if (!m_purConfig.present)
+    {
+      return false;
+    }
+  // A PUR configuration is valid only in the cell that provided it (TS 36.331 5.3.3.19).
+  if (m_purConfigCellId != 0 && m_cellId != m_purConfigCellId)
     {
       return false;
     }
@@ -4850,6 +5022,31 @@ LteUeRrc::ExecutePurUlTransmission ()
       return;
     }
 
+  // PUR grant airtime. TS 36.331 PUR-Config carries the TBS and NPUSCH repetitions for
+  // the UE's coverage; a fixed 16 ms grant made PUR cost the same at CE0, CE1 and CE2.
+  // Like Msg3/EDT (sent before the eNB has a fresh RSRP report, NbiotScheduler), size it
+  // with the NPUSCH AMC at the representative MCL of the UE's CE level.
+  {
+    static NbiotAmc purAmc;
+    double mcl = 144.0;
+    const auto ce = m_cmacSapProvider.at (0)->GetCoverageEnhancementLevel ();
+    if (ce == NbIotRrcSap::NprachParametersNb::CoverageEnhancementLevel::two)
+      {
+        mcl = 164.0;
+      }
+    else if (ce == NbIotRrcSap::NprachParametersNb::CoverageEnhancementLevel::one)
+      {
+        mcl = 154.0;
+      }
+    const uint32_t tbsBits =
+        std::min<uint32_t> ((10 + m_packetStored.front ()->GetSize ()) * 8, m_purConfig.maxTbsBits);
+    const int sf = purAmc.getMsg3Subframes (mcl, static_cast<int> (tbsBits), 15000, 15);
+    if (sf > 0)
+      {
+        m_purConfig.npuschTxDurationMs = static_cast<uint32_t> (sf);
+      }
+  }
+
   DoNotifyEnergyState (NbiotEnergyModel::PowerState::RRC_CONNECTED_SENDING_NPUSCH);
 
   // After NPUSCH air time, listen for PUR response (NPDCCH proxy) until ACK / timeout.
@@ -4871,7 +5068,8 @@ LteUeRrc::ExecutePurUlTransmission ()
   msg.purRnti = m_purConfig.purRnti;
   msg.dedicatedInfoNas = m_packetStored.front ();
   // AS RAI only if this is the sole buffered UL SDU (36.321 §5.4.8).
-  msg.rai = m_enableRai && (m_packetStored.size () == 1);
+  msg.rai = m_enableRai && (m_packetStored.size () == 1)
+            && !NbIotHasMoreDataTag (m_packetStored.front ());
   m_rrcSapUser->SendPurUlTransmissionNb (msg);
 }
 
@@ -4934,7 +5132,7 @@ LteUeRrc::DoRecvPurAckNb (NbIotRrcSap::PurAckNb msg)
         {
           LogRA (true, Simulator::Now () - m_connectStartTime);
         }
-      DoNotifyEnergyState (GetSuspendEnergyState ());
+      EnterIdleSuspend ();
 
       // Further buffered SDUs: another PUR occasion if still eligible, else resume/RA.
       if (!m_packetStored.empty ()
@@ -4963,6 +5161,7 @@ LteUeRrc::ConfigurePur (NbIotRrcSap::PurConfigNb cfg)
 {
   m_purConfig = cfg;
   m_purConfigTime = Simulator::Now ();
+  m_purConfigCellId = m_cellId;
   m_purConsecutiveSkips = 0;
   if (!m_cmacSapProvider.empty () && m_cmacSapProvider.at (0) != nullptr)
     {

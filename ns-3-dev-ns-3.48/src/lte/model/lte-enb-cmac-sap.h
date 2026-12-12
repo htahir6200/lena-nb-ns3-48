@@ -89,6 +89,26 @@ public:
    * \param rnti 
    */
   virtual void RemoveUeFromScheduler(uint16_t rnti) = 0;
+
+  /**
+   * NB-IoT: tell the MAC whether the RRC has suspended (released) the UE. A suspended UE
+   * sends no HARQ feedback and no NPUSCH, so the MAC must not treat their absence as DTX.
+   * @param rnti the RNTI
+   * @param suspended true once the UE context is in an idle/suspend state
+   */
+  virtual void SetUeSuspendedNb (uint16_t rnti, bool suspended)
+  {
+  }
+  /**
+   * NB-IoT: announce the size of an expected Msg5 when Msg3 carried no data-volume
+   * report (EDT answered with an RRCConnectionSetup fallback), so the MAC grants it after
+   * the Msg4 HARQ ACK.
+   * @param rnti the RNTI
+   * @param bytes expected Msg5 size in bytes
+   */
+  virtual void SetExpectedMsg5Nb (uint16_t rnti, uint32_t bytes)
+  {
+  }
   /**
    * Logical Channel information to be passed to CmacSapProvider::ConfigureLc
    *

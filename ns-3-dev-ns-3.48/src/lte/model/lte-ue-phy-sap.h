@@ -81,6 +81,13 @@ public:
   virtual double GetRSRP() = 0;
   
   virtual void SendHarqAckResponse(bool ack) = 0;
+  /**
+   * Send a DL HARQ-ACK/NACK on behalf of the given C-RNTI (the RNTI that received the
+   * NPDSCH), even if the RNTI has been released before the HARQ-ACK resource.
+   * @param ack true for ACK
+   * @param rnti the C-RNTI that received the NPDSCH
+   */
+  virtual void SendHarqAckResponseForRnti (bool ack, uint16_t rnti) = 0;
 
 };
 

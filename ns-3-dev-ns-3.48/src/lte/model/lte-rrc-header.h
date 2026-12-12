@@ -854,6 +854,7 @@ public:
 
 private:
   uint8_t m_rrcTransactionIdentifier; ///< RRC transaction identifier
+  bool m_rai{false}; ///< AS release assistance indication (carried in the spare bitmap)
 
 };
 

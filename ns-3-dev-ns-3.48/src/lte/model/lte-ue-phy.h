@@ -677,6 +677,12 @@ private:
   virtual double DoGetRSRP();
 
   virtual void DoSendHarqResponse(bool ack);
+  /**
+   * Queue a DL HARQ-ACK/NACK for the given C-RNTI.
+   * @param ack true for ACK
+   * @param rnti the C-RNTI that received the NPDSCH
+   */
+  void DoSendHarqResponseForRnti (bool ack, uint16_t rnti);
 
   void AddNbiotExpectedTb();
   // P4.1: pending NPDSCH TB params from DCI N1 (applied when AddNbiotExpectedTb runs).

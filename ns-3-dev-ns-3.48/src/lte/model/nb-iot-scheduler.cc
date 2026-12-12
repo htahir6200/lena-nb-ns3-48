@@ -290,6 +290,12 @@ NbiotScheduler::IsSearchSpaceBegin (SearchSpaceConfig ssc)
 }
 
 void
+NbiotScheduler::SetCeLinkFromAccess (bool on)
+{
+  m_ceLinkFromAccess = on;
+}
+
+void
 NbiotScheduler::SetRntiRsrpMap (std::map<uint16_t, double> map)
 {
   m_rntiRsrpMap = map;
@@ -507,12 +513,20 @@ NbiotScheduler::ScheduleNpdcchMessage (NbIotRrcSap::NpdcchMessage &message, Sear
                           couplingloss = 154.0;
                         }
                       {
+                        const double ceRepresentative = couplingloss;
                         std::map<uint16_t, double>::const_iterator rsIt =
                             m_rntiRsrpMap.find (rar->cellRnti);
                         if (rsIt != m_rntiRsrpMap.end () && std::isfinite (rsIt->second))
                           {
                             couplingloss =
                                 std::abs (std::floor (rsIt->second - 43.0 - corr));
+                          }
+                        if (m_ceLinkFromAccess
+                            && rar->ceLevel != NbIotRrcSap::NprachParametersNb::
+                                                   CoverageEnhancementLevel::zero)
+                          {
+                            couplingloss = std::max (couplingloss, ceRepresentative);
+                            m_rntiAccessCe[rar->cellRnti] = rar->ceLevel;
                           }
                       }
                       subframesNpusch =
@@ -1086,6 +1100,29 @@ NbiotScheduler::CreateDciNpdcchMessage (uint16_t rnti, NbIotRrcSap::NpdcchMessag
   if (rsrpIt != m_rntiRsrpMap.end () && std::isfinite (rsrpIt->second))
     {
       rsrpDbm = rsrpIt->second;
+    }
+
+  // Forced-CE runs: the UE's link is at least as poor as the representative MCL of the
+  // CE level it accessed with (154/164 dB for CE1/CE2, as for Msg3), so data grants and
+  // DCI repetitions pay the same coverage class as the access phase.
+  if (m_ceLinkFromAccess)
+    {
+      auto ceIt = m_rntiAccessCe.find (rnti);
+      // CE0: the measured link already is a CE0 link; only CE1/CE2 get a coverage floor.
+      if (ceIt != m_rntiAccessCe.end ()
+          && ceIt->second != NbIotRrcSap::NprachParametersNb::CoverageEnhancementLevel::zero)
+        {
+          double mcl = 144.0;
+          if (ceIt->second == NbIotRrcSap::NprachParametersNb::CoverageEnhancementLevel::two)
+            {
+              mcl = 164.0;
+            }
+          else if (ceIt->second == NbIotRrcSap::NprachParametersNb::CoverageEnhancementLevel::one)
+            {
+              mcl = 154.0;
+            }
+          rsrpDbm = std::min (rsrpDbm, 43.0 + correction_factor - mcl);
+        }
     }
 
   NbIotRrcSap::NprachParametersNb::CoverageEnhancementLevel ceLevel;

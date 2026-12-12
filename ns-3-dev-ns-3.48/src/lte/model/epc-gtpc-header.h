@@ -116,9 +116,9 @@ public:
   /// FTEID structure
   struct Fteid_t
   {
-    InterfaceType_t interfaceType;
+    InterfaceType_t interfaceType{S1U_ENB_GTPU}; ///< default avoids reading an unset enum
     Ipv4Address addr;
-    uint32_t teid;
+    uint32_t teid{0};
   };
 
   /// Message Type enumeration

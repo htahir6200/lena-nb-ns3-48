@@ -392,6 +392,9 @@ private:
   bool m_enablePoListen;
   Time m_pagingCycle;
   Time m_poListenDuration;
+  /// -1 = select CE from RSRP; 0/1/2 = force NPRACH CE level (ML atlas).
+  int8_t m_forcedCeLevel;
+  bool m_enableAsRai; ///< AS RAI via zero BSR after the last DRB PDU
   bool m_edrxPoActive;
   EventId m_poListenEvent;
   EventId m_poEndEvent;

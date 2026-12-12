@@ -247,7 +247,7 @@ EpcEnbApplication::DoResumeUe(uint16_t rnti, uint64_t resumeId)
   for(std::map<uint8_t, uint32_t>::iterator bidIt = it->second.begin(); bidIt != it->second.end(); ++bidIt){
     m_teidRbidMap[bidIt->second].m_rnti = rnti;
   }
-  m_resumeRbidTeidMap.erase(rnti);
+  m_resumeRbidTeidMap.erase(resumeId);
   for (auto it = m_imsiRntiMap.begin(); it != m_imsiRntiMap.end(); ++it){
     if (it->second == rnti){
       m_imsiRntiMap.erase(it);
@@ -255,6 +255,32 @@ EpcEnbApplication::DoResumeUe(uint16_t rnti, uint64_t resumeId)
     }
   }
   
+}
+
+void
+EpcEnbApplication::TransferParkedResume (uint64_t resumeId, Ptr<EpcEnbApplication> dst)
+{
+  NS_ASSERT (dst != nullptr);
+  auto it = m_resumeRbidTeidMap.find (resumeId);
+  if (it != m_resumeRbidTeidMap.end ())
+    {
+      dst->m_resumeRbidTeidMap[resumeId] = it->second;
+      m_resumeRbidTeidMap.erase (it);
+    }
+  for (auto imsiIt = m_imsiResumeIdMap.begin (); imsiIt != m_imsiResumeIdMap.end (); ++imsiIt)
+    {
+      if (imsiIt->second == resumeId)
+        {
+          const uint64_t imsi = imsiIt->first;
+          dst->m_imsiResumeIdMap[imsi] = resumeId;
+          // Neighbour must treat IMSI as already known to the MME so
+          // InitialUeMessage after resume does not allocate a second DRB.
+          dst->m_imsiRntiMap[imsi] = 0;
+          m_imsiRntiMap.erase (imsi);
+          m_imsiResumeIdMap.erase (imsiIt);
+          break;
+        }
+    }
 }
 void 
 EpcEnbApplication::DoInitialContextSetupRequest (uint64_t mmeUeS1Id, uint16_t enbUeS1Id, std::list<EpcS1apSapEnb::ErabToBeSetupItem> erabToBeSetupList)

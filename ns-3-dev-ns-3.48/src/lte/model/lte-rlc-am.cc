@@ -29,6 +29,7 @@
 #include "ns3/lte-rlc-am.h"
 #include "ns3/lte-rlc-sdu-status-tag.h"
 #include "ns3/lte-rlc-tag.h"
+#include "nb-iot-rai-tag.h"
 
 
 namespace ns3 {
@@ -1333,6 +1334,15 @@ LteRlcAm::DoNotifyTxOpportunityNb (LteMacSapUser::TxOpportunityParameters txOpPa
   params.layer = txOpParams.layer;
   params.harqProcessId = txOpParams.harqId;
   params.componentCarrierId = txOpParams.componentCarrierId;
+
+  // AS RAI support: mark the PDU that leaves this DRB with nothing to send or resend.
+  // Not while the application still has data for this session (NbIotMoreDataTag).
+  if (m_lcid >= 3 && m_txonBufferSize == 0 && m_retxBufferSize == 0
+      && !NbIotHasMoreDataTag (params.pdu))
+    {
+      NbIotLastDrbPduTag lastTag;
+      params.pdu->AddPacketTag (lastTag);
+    }
 
   //m_macSapProvider->TransmitPdu (params);
   Simulator::Schedule(MilliSeconds(schedulingDelay), &LteMacSapProvider::TransmitPdu, m_macSapProvider, params);

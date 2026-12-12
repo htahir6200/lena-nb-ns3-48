@@ -78,6 +78,8 @@ public:
   virtual void MoveUeToResume(uint16_t rnti,uint64_t resumeId);
   virtual void ResumeUe(uint16_t rnti,uint64_t resumeId);
   virtual void RemoveUeFromScheduler(uint16_t rnti);
+  virtual void SetUeSuspendedNb (uint16_t rnti, bool suspended);
+  virtual void SetExpectedMsg5Nb (uint16_t rnti, uint32_t bytes);
   virtual void AddLc (LcInfo lcinfo, LteMacSapUser *msu);
   virtual void ReconfigureLc (LcInfo lcinfo);
   virtual void ReleaseLc (uint16_t rnti, uint8_t lcid);
@@ -118,6 +120,18 @@ EnbMacMemberLteEnbCmacSapProvider::MoveUeToResume(uint16_t rnti, uint64_t resume
 {
   m_mac->DoMoveUeToResume(rnti,resumeId);
 }
+void
+EnbMacMemberLteEnbCmacSapProvider::SetUeSuspendedNb (uint16_t rnti, bool suspended)
+{
+  m_mac->DoSetUeSuspendedNb (rnti, suspended);
+}
+
+void
+EnbMacMemberLteEnbCmacSapProvider::SetExpectedMsg5Nb (uint16_t rnti, uint32_t bytes)
+{
+  m_mac->DoSetExpectedMsg5Nb (rnti, bytes);
+}
+
 void
 EnbMacMemberLteEnbCmacSapProvider::RemoveUeFromScheduler(uint16_t rnti)
 {
@@ -383,6 +397,12 @@ LteEnbMac::GetTypeId (void)
           .SetParent<Object> ()
           .SetGroupName ("Lte")
           .AddConstructor<LteEnbMac> ()
+          .AddAttribute ("NbCeLinkFromAccess",
+                         "NB-IoT: size every grant of a UE for at least the representative "
+                         "coupling loss of the CE level of its random access (forced-CE runs)",
+                         BooleanValue (false),
+                         MakeBooleanAccessor (&LteEnbMac::m_nbCeLinkFromAccess),
+                         MakeBooleanChecker ())
           .AddAttribute ("NumberOfRaPreambles",
                          "how many random access preambles are available for the contention based "
                          "RACH process",
@@ -934,6 +954,7 @@ LteEnbMac::DoSubframeIndicationNb (uint32_t frameNo, uint32_t subframeNo)
                                                        m_ce2Parameter},
           m_sib2Nb);
       m_schedulerNb->SetLogDir(m_logdir);
+      m_schedulerNb->SetCeLinkFromAccess (m_nbCeLinkFromAccess);
     }
 
   // Consume UL HARQ feedback (Format-1 N0 only). Retx only if PDU never arrived.
@@ -945,6 +966,7 @@ LteEnbMac::DoSubframeIndicationNb (uint32_t frameNo, uint32_t subframeNo)
         {
           continue;
         }
+      m_nbUlFbSeq[rnti] = m_nbUlGrantSeq[rnti];
       if (ulInfo.m_receptionStatus == UlInfoListElement_s::Ok || m_nbUlHarqGotPdu[rnti])
         {
           m_nbUlHarqOutstanding[rnti] = false;
@@ -1024,6 +1046,15 @@ LteEnbMac::DoSubframeIndicationNb (uint32_t frameNo, uint32_t subframeNo)
               if (!contention_resolution[it->rnti])
                 {
                   int subframestowait = *(it->dciN1.npdschOpportunity.end () - 1) - currentsubframe;
+                  if (!it->dciN1.npuschOpportunity.empty ()
+                      && !it->dciN1.npuschOpportunity.back ().second.empty ())
+                    {
+                      const uint32_t seq = ++m_nbDlGrantSeq[it->rnti];
+                      const int ackEnd =
+                          it->dciN1.npuschOpportunity.back ().second.back () - currentsubframe;
+                      Simulator::Schedule (MilliSeconds (std::max (ackEnd, subframestowait) + 5),
+                                           &LteEnbMac::CheckDlDtxNb, this, it->rnti, seq);
+                    }
                   // NB HARQ retx: replay stored MAC PDU; skip RLC TxOpportunity.
                   if (m_nbDlHarqNackPending[it->rnti] &&
                       m_nbDlHarqPayload.find (it->rnti) != m_nbDlHarqPayload.end () &&
@@ -1079,16 +1110,11 @@ LteEnbMac::DoSubframeIndicationNb (uint32_t frameNo, uint32_t subframeNo)
                         bytesforallLc -= bsr->second.statusPduSize;
                         bsr->second.statusPduSize = 0;
                       }
-                    else
-                      {
-                        if (bsr->second.statusPduSize > bytesforallLc)
-                          {
-                            NS_FATAL_ERROR (
-                                "Insufficient Tx Opportunity for sending a status message");
-                          }
-                      }
+                    // A STATUS PDU that does not fit what is left of this TB (an earlier LC
+                    // used it) stays pending: the remaining-buffer request below asks the
+                    // scheduler for another grant.
 
-                    if ((bytesforallLc> 7) // 7 is the min TxOpportunity useful for Rlc
+                    if ((bytesforallLc >= 7) // 7 is the min TxOpportunity useful for Rlc
                         && ((bsr->second.retxQueueSize > 0) ||
                             (bsr->second.txQueueSize > 0)))
                       {
@@ -1213,9 +1239,19 @@ LteEnbMac::DoSubframeIndicationNb (uint32_t frameNo, uint32_t subframeNo)
             m_nbUlHarqOutstanding[it->rnti] = true;
             m_nbUlHarqGotPdu[it->rnti] = false;
             m_nbUlHarqTbsBytes[it->rnti] = it->tbs / 8;
-            if (it->dciN0.NDI)
+            if (it->dciN0.NDI && !m_nbUlDtxRegrant[it->rnti])
               {
                 m_nbUlHarqRetxCount[it->rnti] = 0;
+              }
+            m_nbUlDtxRegrant[it->rnti] = false;
+            if (it->rnti != 0 && !it->dciN0.npuschOpportunity.empty ()
+                && !it->dciN0.npuschOpportunity.back ().second.empty ())
+              {
+                const uint32_t seq = ++m_nbUlGrantSeq[it->rnti];
+                const int endSf =
+                    it->dciN0.npuschOpportunity.back ().second.back () - currentsubframe;
+                Simulator::Schedule (MilliSeconds (std::max (endSf, 0) + 5),
+                                     &LteEnbMac::CheckUlDtxNb, this, it->rnti, seq);
               }
             // Implement DataInactivity-Timer 
             // Notify RRC about last scheduled NPDSCH Transmission for the rnti
@@ -1260,8 +1296,10 @@ LteEnbMac::DoReceiveLteControlMessage (Ptr<LteControlMessage> msg)
       Ptr<DlHarqFeedbackNbiotControlMessage> dlharq =
           DynamicCast<DlHarqFeedbackNbiotControlMessage> (msg);
       const uint16_t rnti = dlharq->GetRnti ();
+      m_nbDlFbSeq[rnti] = m_nbDlGrantSeq[rnti];
       if (dlharq->GetAcknowledgement ())
         {
+          m_nbDlDtxRetxCount[rnti] = 0;
           m_nbDlHarqPayload.erase (rnti);
           m_nbDlHarqNackPending[rnti] = false;
           // MSG4 ACKed → schedule MSG5 UL from stored BSR (once).
@@ -1274,23 +1312,22 @@ LteEnbMac::DoReceiveLteControlMessage (Ptr<LteControlMessage> msg)
         }
       else
         {
-          // NACK: do not treat as MSG4 complete. Retransmit stored MAC PDU.
-          m_nbDlHarqNackPending[rnti] = true;
-          uint64_t tbsBytes = 1;
-          auto harqIt = m_nbDlHarqPayload.find (rnti);
-          if (harqIt != m_nbDlHarqPayload.end () && harqIt->second != nullptr)
+          // NACK: do not treat as MSG4 complete. Retransmit the stored MAC PDU, at most
+          // m_nbDlDtxMaxRetx times; with nothing stored there is nothing to resend (a
+          // payload-less retx was NACKed again every ~32 ms and held the UE Connected).
+          auto plIt = m_nbDlHarqPayload.find (rnti);
+          if (plIt == m_nbDlHarqPayload.end () || plIt->second == nullptr
+              || m_nbDlDtxRetxCount[rnti] >= m_nbDlDtxMaxRetx)
             {
-              tbsBytes = 0;
-              for (auto pit = harqIt->second->Begin (); pit != harqIt->second->End (); ++pit)
-                {
-                  tbsBytes += (*pit)->GetSize ();
-                }
-              if (tbsBytes == 0)
-                {
-                  tbsBytes = 1;
-                }
+              m_nbDlHarqPayload.erase (rnti);
+              m_nbDlHarqNackPending[rnti] = false;
+              m_nbDlDtxRetxCount[rnti] = 0;
             }
-          m_schedulerNb->ScheduleDlHarqRetx (rnti, tbsBytes);
+          else
+            {
+              ++m_nbDlDtxRetxCount[rnti];
+              TriggerDlHarqRetxNb (rnti);
+            }
         }
     }
   else
@@ -1371,6 +1408,25 @@ void
 LteEnbMac::ReceiveBsrMessage (MacCeListElement_s bsr)
 {
   NS_LOG_FUNCTION (this);
+  // NB-IoT: the NB scheduler only learns UL demand from the BSR carried on UL PDUs. New UL
+  // data that reaches an empty buffer in Connected mode is reported by this stand-alone BSR
+  // (the scheduling-request role: NPRACH in Rel-13, SR with HARQ-ACK in Rel-15); without it
+  // the data waited for the inactivity release and was lost.
+  if (m_schedulerNb != nullptr)
+    {
+      const uint16_t rnti = bsr.m_rnti;
+      uint32_t bytes = 0;
+      for (uint8_t id : bsr.m_macCeValue.m_bufferStatus)
+        {
+          bytes += BufferSizeLevelBsr::BsrId2BufferSize (id);
+        }
+      if (bytes > 0 && m_connectionSuccessful[rnti] && !m_nbUeSuspended[rnti]
+          && !m_nbUlHarqOutstanding[rnti] && m_rlcAttached.find (rnti) != m_rlcAttached.end ())
+        {
+          m_schedulerNb->ScheduleUlRlcBufferReq (rnti, bytes + 4); // + RLC/MAC header
+        }
+      return;
+    }
   m_ccmMacSapUser->UlReceiveMacCe (bsr, m_componentCarrierId);
 }
 
@@ -1440,7 +1496,10 @@ LteEnbMac::DoReceivePhyPdu (Ptr<Packet> p)
     buffersize = DataVolumeDPR::DVId2BufferSize(dprTag.GetDataVolumeValue());
     m_ueStoredBSR[rnti] = buffersize;
 
-  }else if (p->RemovePacketTag(bsrTag)){
+  }else if (p->RemovePacketTag(bsrTag) && bsrTag.GetBufferStatusReportIndex () == 0){
+    // Zero BSR from an NB-IoT UE: AS release assistance (no further data expected).
+    m_cmacSapUser->NotifyDataInactivityNb (rnti, lcid);
+  }else if (bsrTag.GetBufferStatusReportIndex () > 0){
   buffersize = BufferSizeLevelBsr::BsrId2BufferSize(bsrTag.GetBufferStatusReportIndex());
   buffersize += 4; // Compensate RLC Header etc
   //NS_BUILD_DEBUG(std::cout << "-------------------------" << std::endl);
@@ -1527,6 +1586,19 @@ LteEnbMac::DoMoveUeToResume(uint16_t rnti, uint64_t resumeId){
   m_resumeRlcAttached[resumeId] = m_rlcAttached[rnti];
   m_connectionSuccessful[rnti]= false;
 }
+void
+LteEnbMac::TransferParkedResume (uint64_t resumeId, Ptr<LteEnbMac> dst)
+{
+  NS_ASSERT (dst != nullptr);
+  auto it = m_resumeRlcAttached.find (resumeId);
+  if (it == m_resumeRlcAttached.end ())
+    {
+      return;
+    }
+  dst->m_resumeRlcAttached[resumeId] = it->second;
+  m_resumeRlcAttached.erase (it);
+}
+
 void 
 LteEnbMac::DoResumeUe(uint16_t rnti, uint64_t resumeId){
   m_rlcAttached[rnti] = m_resumeRlcAttached[resumeId];
@@ -1581,6 +1653,11 @@ LteEnbMac::DoRemoveUe (uint16_t rnti)
   m_nbUlHarqTbsBytes.erase (rnti);
   m_nbUlHarqRetxCount.erase (rnti);
   m_nbUlHarqGotPdu.erase (rnti);
+  // Grant sequence counters stay monotonic across RNTI reuse so a pending DTX check of a
+  // removed UE can never match a grant of the next holder of the RNTI.
+  m_nbUlDtxRegrant.erase (rnti);
+  m_nbDlDtxRetxCount.erase (rnti);
+  m_nbUeSuspended.erase (rnti);
   if (m_noDataIndicators.find (rnti) != m_noDataIndicators.end ())
     {
       m_noDataIndicators[rnti].Cancel ();
@@ -2095,6 +2172,11 @@ void
 LteEnbMac::DoUlInfoListElementHarqFeeback (UlInfoListElement_s params)
 {
   NS_LOG_FUNCTION (this);
+  // CRC feedback for the outstanding N0 (consumed at the next subframe) rules out DTX.
+  if (m_nbUlHarqOutstanding[params.m_rnti])
+    {
+      m_nbUlFbSeq[params.m_rnti] = m_nbUlGrantSeq[params.m_rnti];
+    }
   m_ulInfoListReceived.push_back (params);
 }
 
@@ -2152,5 +2234,120 @@ void LteEnbMac::CheckForDataInactivity(uint16_t rnti){
   }
 }
 void LteEnbMac::DoReportNoTransmissionNb(uint16_t rnti, uint8_t lcid){
+}
+
+void
+LteEnbMac::TriggerDlHarqRetxNb (uint16_t rnti)
+{
+  m_nbDlHarqNackPending[rnti] = true;
+  uint64_t tbsBytes = 1;
+  auto harqIt = m_nbDlHarqPayload.find (rnti);
+  if (harqIt != m_nbDlHarqPayload.end () && harqIt->second != nullptr)
+    {
+      tbsBytes = 0;
+      for (auto pit = harqIt->second->Begin (); pit != harqIt->second->End (); ++pit)
+        {
+          tbsBytes += (*pit)->GetSize ();
+        }
+      if (tbsBytes == 0)
+        {
+          tbsBytes = 1;
+        }
+    }
+  m_schedulerNb->ScheduleDlHarqRetx (rnti, tbsBytes);
+}
+
+void
+LteEnbMac::DoSetUeSuspendedNb (uint16_t rnti, bool suspended)
+{
+  m_nbUeSuspended[rnti] = suspended;
+}
+
+void
+LteEnbMac::DoSetExpectedMsg5Nb (uint16_t rnti, uint32_t bytes)
+{
+  if (m_ueStoredBSR[rnti] < bytes)
+    {
+      m_ueStoredBSR[rnti] = bytes;
+    }
+}
+
+void
+LteEnbMac::CheckUlDtxNb (uint16_t rnti, uint32_t seq)
+{
+  if (m_nbUeSuspended[rnti])
+    {
+      return;
+    }
+  // A newer grant, a received PDU or CRC feedback supersedes this check.
+  if (m_nbUlGrantSeq[rnti] != seq || m_nbUlFbSeq[rnti] == seq || !m_nbUlHarqOutstanding[rnti]
+      || m_nbUlHarqGotPdu[rnti] || m_rlcAttached.find (rnti) == m_rlcAttached.end ())
+    {
+      return;
+    }
+  // The UE did not decode the N0, so it holds no HARQ data for this grant: repeat the
+  // grant as a new transmission (NDI toggled w.r.t. the UE's last one). An NDI=0
+  // retransmission would make the UE resend its previous TB.
+  m_nbUlHarqOutstanding[rnti] = false;
+  if (m_nbUlHarqRetxCount[rnti] >= m_nbUlHarqMaxRetx)
+    {
+      m_nbUlHarqRetxCount[rnti] = 0;
+      return;
+    }
+  const uint8_t count = m_nbUlHarqRetxCount[rnti] + 1;
+  uint64_t tbsBytes = m_nbUlHarqTbsBytes[rnti];
+  if (tbsBytes == 0)
+    {
+      tbsBytes = 1;
+    }
+  NS_LOG_INFO ("UL DTX for RNTI " << rnti << ": no NPUSCH for the N0 grant, re-grant");
+  if (!m_logdir.empty ())
+    {
+      std::ofstream logfile;
+      logfile.open (m_logdir + "MAC.log", std::ios_base::app);
+      logfile << rnti << ",UlDtxRegrant," << Simulator::Now ().GetMilliSeconds () << ","
+              << static_cast<uint32_t> (count) << "," << tbsBytes << "\n";
+      logfile.close ();
+    }
+  m_nbUlDtxRegrant[rnti] = true;
+  m_schedulerNb->ScheduleUlRlcBufferReq (rnti, tbsBytes);
+  m_nbUlHarqRetxCount[rnti] = count;
+}
+
+void
+LteEnbMac::CheckDlDtxNb (uint16_t rnti, uint32_t seq)
+{
+  if (m_nbUeSuspended[rnti])
+    {
+      return;
+    }
+  if (m_nbDlGrantSeq[rnti] != seq || m_nbDlFbSeq[rnti] == seq
+      || m_rlcAttached.find (rnti) == m_rlcAttached.end ())
+    {
+      return;
+    }
+  auto harqIt = m_nbDlHarqPayload.find (rnti);
+  if (harqIt == m_nbDlHarqPayload.end () || harqIt->second == nullptr
+      || harqIt->second->GetNPackets () == 0)
+    {
+      return;
+    }
+  if (m_nbDlDtxRetxCount[rnti] >= m_nbDlDtxMaxRetx)
+    {
+      m_nbDlDtxRetxCount[rnti] = 0;
+      m_nbDlHarqPayload.erase (rnti);
+      return;
+    }
+  ++m_nbDlDtxRetxCount[rnti];
+  NS_LOG_INFO ("DL DTX for RNTI " << rnti << ": no HARQ feedback for the N1 grant, retransmit");
+  if (!m_logdir.empty ())
+    {
+      std::ofstream logfile;
+      logfile.open (m_logdir + "MAC.log", std::ios_base::app);
+      logfile << rnti << ",DlDtxRetx," << Simulator::Now ().GetMilliSeconds () << ","
+              << static_cast<uint32_t> (m_nbDlDtxRetxCount[rnti]) << "\n";
+      logfile.close ();
+    }
+  TriggerDlHarqRetxNb (rnti);
 }
 } // namespace ns3

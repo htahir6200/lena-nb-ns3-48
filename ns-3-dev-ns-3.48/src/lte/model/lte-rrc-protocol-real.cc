@@ -36,6 +36,12 @@
 #include "lte-enb-rrc.h"
 #include "lte-enb-net-device.h"
 #include "lte-ue-net-device.h"
+#include "lte-enb-phy.h"
+#include "lte-ue-phy.h"
+#include "lte-spectrum-phy.h"
+#include <ns3/boolean.h>
+#include <ns3/double.h>
+#include <ns3/random-variable-stream.h>
 
 #include <chrono>
 #include <iomanip>
@@ -47,6 +53,70 @@
 namespace ns3 {
 
 NS_LOG_COMPONENT_DEFINE ("LteRrcProtocolReal");
+
+/**
+ * PUR data and PUR ACK are carried by delayed SAP calls, not through LteSpectrumPhy.
+ * Apply the same NB-IoT error floors here so PUR sees the radio-stress settings:
+ * the PUR NPUSCH uses the receiving eNB UL phy's data floor, the PUR ACK (NPDCCH)
+ * the receiving UE DL phy's control floor. Single attempt: a loss lets the UE MAC
+ * pur-ResponseWindowTimer expire and the UE falls back to Resume (TS 36.321 5.4.7.1).
+ *
+ * @param phy receiving spectrum phy
+ * @param data true for a data TB, false for a control message
+ * @return true if the transmission is lost
+ */
+static bool
+NbIotSapTransmissionLost (Ptr<LteSpectrumPhy> phy, bool data)
+{
+  static Ptr<UniformRandomVariable> s_uniform = CreateObject<UniformRandomVariable> ();
+  if (phy == nullptr)
+    {
+      return false;
+    }
+  BooleanValue enabled;
+  DoubleValue floor;
+  phy->GetAttribute (data ? "DataErrorModelEnabled" : "CtrlErrorModelEnabled", enabled);
+  if (!enabled.Get ())
+    {
+      return false;
+    }
+  phy->GetAttribute (data ? "NbIotDataBlerFloor" : "NbIotCtrlErrorFloor", floor);
+  if (floor.Get () <= 0.0)
+    {
+      return false;
+    }
+  return s_uniform->GetValue () < floor.Get ();
+}
+
+namespace {
+
+LteUeRrcSapProvider*
+FindUeRrcSapProviderByRnti (uint16_t rnti, uint16_t cellId)
+{
+  // RNTIs are only unique within a cell: match the serving cell as well, otherwise a
+  // message for RNTI x in one cell reaches the UE holding RNTI x in another cell.
+  for (NodeList::Iterator i = NodeList::Begin (); i != NodeList::End (); ++i)
+    {
+      Ptr<Node> node = *i;
+      const int nDevs = node->GetNDevices ();
+      for (int j = 0; j < nDevs; ++j)
+        {
+          Ptr<LteUeNetDevice> ueDev = node->GetDevice (j)->GetObject<LteUeNetDevice> ();
+          if (ueDev == nullptr)
+            {
+              continue;
+            }
+          Ptr<LteUeRrc> ueRrc = ueDev->GetRrc ();
+          if (ueRrc != nullptr && ueRrc->GetRnti () == rnti && ueRrc->GetCellId () == cellId)
+            {
+              return ueRrc->GetLteUeRrcSapProvider ();
+            }
+        }
+    }
+  return nullptr;
+}
+
+} // namespace
 
 /// RRC real message delay
 const Time RRC_REAL_MSG_DELAY = MilliSeconds (0); 
@@ -244,6 +314,7 @@ void
 LteUeRrcProtocolReal::DoSendRrcEarlyDataRequestNb (NbIotRrcSap::RrcEarlyDataRequestNb msg)
 {
   m_rnti = m_rrc->GetRnti ();
+  SetEnbRrcSapProvider ();
   Ptr<Packet> packet = Create<Packet> ();
 
   RrcEarlyDataRequestNbHeader rrcEarlyDataRequestNbHeader;
@@ -280,6 +351,7 @@ LteUeRrcProtocolReal::DoSendPurUlTransmissionNb (NbIotRrcSap::PurUlTransmissionN
   EnsureEnbRrcSapProvider ();
   uint16_t cellId = m_rrc->GetCellId ();
   uint32_t enbNodeId = 0;
+  Ptr<LteSpectrumPhy> enbUlPhy;
   for (NodeList::Iterator i = NodeList::Begin (); i != NodeList::End (); ++i)
     {
       Ptr<Node> node = *i;
@@ -289,6 +361,7 @@ LteUeRrcProtocolReal::DoSendPurUlTransmissionNb (NbIotRrcSap::PurUlTransmissionN
           if (enbDev != nullptr && enbDev->HasCellId (cellId))
             {
               enbNodeId = node->GetId ();
+              enbUlPhy = enbDev->GetPhy ()->GetUlSpectrumPhy ();
               Ptr<LteEnbRrcProtocolReal> enbProto =
                   enbDev->GetRrc ()->GetObject<LteEnbRrcProtocolReal> ();
               if (enbProto != nullptr)
@@ -315,6 +388,18 @@ LteUeRrcProtocolReal::DoSendPurUlTransmissionNb (NbIotRrcSap::PurUlTransmissionN
       logfile << m_rrc->GetImsi () << ",TransmissionUsingPur,"
               << Simulator::Now ().GetMilliSeconds () << "\n";
       logfile.close ();
+    }
+  if (NbIotSapTransmissionLost (enbUlPhy, true))
+    {
+      // NPUSCH energy is still billed by the UE; the eNB never sees the SDU.
+      NS_LOG_INFO ("PUR UL lost on the air (data floor), resumeId " << msg.resumeIdentity);
+      if (m_logging)
+        {
+          std::ofstream logfile ((m_logdir + "MAC.log").c_str (), std::ios_base::app);
+          logfile << m_rrc->GetImsi () << ",PurUlLost," << Simulator::Now ().GetMilliSeconds ()
+                  << "\n";
+        }
+      return;
     }
   Simulator::ScheduleWithContext (enbNodeId,
                                   airDelay,
@@ -546,8 +631,7 @@ LteUeRrcProtocolReal::DoReceivePdcpPdu (Ptr<Packet> p)
       rrcEarlyDataCompleteNbMsg = rrcEarlyDataCompleteNbHeader.GetMessage();
       rrcEarlyDataCompleteNbMsg.dedicatedInfoNas = p;
       m_ueRrcSapProvider->RecvRrcEarlyDataCompleteNb(rrcEarlyDataCompleteNbMsg);
-
-
+      break;
     }
 }
 
@@ -790,6 +874,34 @@ LteEnbRrcProtocolReal::DoMoveUeToResume(uint16_t rnti, uint64_t resumeId){
   m_resumeSetupUeParametersMap[resumeId] = m_setupUeParametersMap[rnti];
 }
 
+void
+LteEnbRrcProtocolReal::TransferParkedResume (uint64_t resumeId, Ptr<LteEnbRrcProtocolReal> dst)
+{
+  NS_ASSERT (dst != nullptr);
+  // Only the UE-side SAP provider is meaningful across cells. Source-cell
+  // SRB0/SRB1 setup maps must not be reused on the neighbour (P6.4).
+  auto pIt = m_resumeEnbRrcSapProviderMap.find (resumeId);
+  if (pIt != m_resumeEnbRrcSapProviderMap.end ())
+    {
+      dst->m_resumeEnbRrcSapProviderMap[resumeId] = pIt->second;
+      m_resumeEnbRrcSapProviderMap.erase (pIt);
+    }
+  m_resumeCompleteSetupUeParametersMap.erase (resumeId);
+  m_resumeSetupUeParametersMap.erase (resumeId);
+}
+
+void
+LteEnbRrcProtocolReal::BindRetrievedUe (uint64_t resumeId, uint16_t rnti)
+{
+  auto pIt = m_resumeEnbRrcSapProviderMap.find (resumeId);
+  NS_ASSERT_MSG (pIt != m_resumeEnbRrcSapProviderMap.end (),
+                 "BindRetrievedUe: no UE SAP provider for resumeId " << resumeId);
+  m_enbRrcSapProviderMap[rnti] = pIt->second;
+  m_resumeEnbRrcSapProviderMap.erase (pIt);
+  m_resumeCompleteSetupUeParametersMap.erase (resumeId);
+  m_resumeSetupUeParametersMap.erase (resumeId);
+}
+
 void 
 LteEnbRrcProtocolReal::DoSendSystemInformation (uint16_t cellId, LteRrcSap::SystemInformation msg)
 {
@@ -1014,6 +1126,15 @@ LteEnbRrcProtocolReal::DoSendRrcConnectionReleaseNb (uint16_t rnti, NbIotRrcSap:
   }
 
   m_setupUeParametersMap[rnti].srb1SapProvider->TransmitPdcpSdu (transmitPdcpSduParameters);
+  // CE2 NPDCCH/NPDSCH may not carry SRB1 before MoveUeToResumed; SAP so the UE suspends.
+  LteUeRrcSapProvider* provider = FindUeRrcSapProviderByRnti (rnti, m_cellId);
+  if (provider != nullptr)
+    {
+      Simulator::Schedule (MilliSeconds (4),
+                           &LteUeRrcSapProvider::RecvRrcConnectionReleaseNb,
+                           provider,
+                           msg);
+    }
 }
 
 void
@@ -1070,23 +1191,18 @@ LteEnbRrcProtocolReal::DoReceivePdcpPdu (uint16_t rnti, Ptr<Packet> p)
 void 
 LteEnbRrcProtocolReal::DoSendRrcEarlyDataCompleteNb (uint16_t rnti, NbIotRrcSap::RrcEarlyDataCompleteNb msg)
 {
-  Ptr<Packet> packet = Create<Packet> ();
-
-  RrcEarlyDataCompleteNbHeader rrcEarlyDataCompleteNbHeader;
-  rrcEarlyDataCompleteNbHeader.SetMessage (msg);
-
-  packet->AddHeader (rrcEarlyDataCompleteNbHeader);
-  //uint32_t size = packet->GetSerializedSize();
-  if(msg.dedicatedInfoNas->GetSize() > 0){
-    packet->AddAtEnd(msg.dedicatedInfoNas);
-  }
-  //packet->AddByteTag(NasTag(),size,msg.dedicatedInfoNas->GetSerializedSize());
-
-  LteRlcSapProvider::TransmitPdcpPduParameters transmitPdcpPduParameters;
-  transmitPdcpPduParameters.pdcpPdu = packet;
-  transmitPdcpPduParameters.rnti = rnti;
-  transmitPdcpPduParameters.lcid = 0;
-
+  // Same delivery as PUR ACK: CCCH EDC is not scheduled once the eNB has
+  // already left IDLE_EARLY_DATA_TRANSMISSION, so push it through the UE SAP.
+  LteUeRrcSapProvider* provider = FindUeRrcSapProviderByRnti (rnti, m_cellId);
+  if (provider == nullptr)
+    {
+      std::map<uint16_t, LteUeRrcSapProvider*>::const_iterator it =
+          m_enbRrcSapProviderMap.find (rnti);
+      if (it != m_enbRrcSapProviderMap.end ())
+        {
+          provider = it->second;
+        }
+    }
   if (m_logging)
   {
     std::string logfile_path = m_logdir+"RRC.log";
@@ -1095,8 +1211,40 @@ LteEnbRrcProtocolReal::DoSendRrcEarlyDataCompleteNb (uint16_t rnti, NbIotRrcSap:
     logfile <<  rnti << ",DoSendRrcEarlyDataCompleteNb," << Simulator::Now().GetMilliSeconds() << "\n";
     logfile.close();
   }
-
-  m_setupUeParametersMap[rnti].srb0SapProvider->TransmitPdcpPdu (transmitPdcpPduParameters);
+  if (provider == nullptr)
+    {
+      NS_LOG_WARN ("EDC: no UE SAP for RNTI " << rnti);
+      return;
+    }
+  // Msg4 (EarlyDataComplete) is delivered through the SAP, so apply the control-message
+  // floor of the receiving UE here, as for the PUR ACK. A loss lets T300 expire at the UE.
+  bool edcChecked = false;
+  for (NodeList::Iterator i = NodeList::Begin (); i != NodeList::End () && !edcChecked; ++i)
+    {
+      for (uint32_t j = 0; j < (*i)->GetNDevices (); ++j)
+        {
+          Ptr<LteUeNetDevice> ueDev = (*i)->GetDevice (j)->GetObject<LteUeNetDevice> ();
+          if (ueDev != nullptr && ueDev->GetRrc ()->GetLteUeRrcSapProvider () == provider)
+            {
+              if (NbIotSapTransmissionLost (ueDev->GetPhy ()->GetDlSpectrumPhy (), false))
+                {
+                  NS_LOG_INFO ("EDT Msg4 lost on the air (ctrl floor), RNTI " << rnti);
+                  if (m_logging)
+                    {
+                      std::ofstream lf ((m_logdir + "MAC.log").c_str (), std::ios_base::app);
+                      lf << rnti << ",EdtCompleteLost," << Simulator::Now ().GetMilliSeconds () << "\n";
+                    }
+                  return;
+                }
+              edcChecked = true;
+              break;
+            }
+        }
+    }
+  Simulator::Schedule (MilliSeconds (4),
+                       &LteUeRrcSapProvider::RecvRrcEarlyDataCompleteNb,
+                       provider,
+                       msg);
 }
 
 void
@@ -1147,8 +1295,20 @@ LteEnbRrcProtocolReal::SendPurAckByResumeId (uint64_t resumeId, NbIotRrcSap::Pur
           Ptr<LteUeRrc> ueRrc = ueDev->GetRrc ();
           if (ueRrc->GetResumeId () == resumeId)
             {
+              if (NbIotSapTransmissionLost (ueDev->GetPhy ()->GetDlSpectrumPhy (), false))
+                {
+                  NS_LOG_INFO ("PUR ACK lost on the air (ctrl floor), resumeId " << resumeId);
+                  if (m_logging)
+                    {
+                      std::ofstream logfile ((m_logdir + "MAC.log").c_str (), std::ios_base::app);
+                      logfile << resumeId << ",PurAckLost," << Simulator::Now ().GetMilliSeconds ()
+                              << "\n";
+                    }
+                  return;
+                }
+              // Air delay already applied by LteEnbRrc::PurAckAirDelay before DeliverPurAckNb.
               Simulator::ScheduleWithContext (node->GetId (),
-                                              MilliSeconds (4),
+                                              MilliSeconds (0),
                                               &LteUeRrcSapProvider::RecvPurAckNb,
                                               it->second,
                                               msg);

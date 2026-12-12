@@ -107,6 +107,12 @@ void ScheduleRarReq(NbIotRrcSap::NpdcchMessage, SearchSpaceConfig ssc);
 bool ScheduleNpdcchMessage(NbIotRrcSap::NpdcchMessage &message, SearchSpaceConfig ssc);
            
 void SetRntiRsrpMap(std::map<uint16_t, double> map);
+  /**
+   * When true, a UE's link adaptation (MCL and DCI repetitions) uses at least the
+   * representative coupling loss of the CE level it used for random access (forced-CE runs).
+   * @param on enable
+   */
+  void SetCeLinkFromAccess (bool on);
 void ScheduleUlRlcBufferReq(uint64_t rnti, uint64_t dataSize); // Data in Byte
 void ScheduleDlRlcBufferReq(uint64_t rnti, std::map<uint8_t, LteMacSapProvider::ReportBufferStatusParameters> lcids); // Data in Byte
 /// Queue a DL HARQ retransmission (NDI=0) without new RLC bytes.
@@ -167,6 +173,9 @@ protected:
   const uint64_t m_practicalSchedulingDelayDci2Uplink = 8;
   bool m_log;
   std::map<uint16_t,double> m_rntiRsrpMap;
+  bool m_ceLinkFromAccess = false; ///< see SetCeLinkFromAccess
+  /// CE level of each RNTI's random access (used when m_ceLinkFromAccess)
+  std::map<uint16_t, NbIotRrcSap::NprachParametersNb::CoverageEnhancementLevel> m_rntiAccessCe;
   NbiotAmc m_Amc;
   NbIotRrcSap::SystemInformationBlockType2Nb m_sib2config;
   std::map<SearchSpaceConfig, uint16_t> m_RoundRobinLastScheduled;

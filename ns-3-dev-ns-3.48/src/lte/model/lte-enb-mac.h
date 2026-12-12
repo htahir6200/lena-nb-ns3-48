@@ -93,6 +93,10 @@ public:
    */
   void NotifyNprachPreambleReceived (uint8_t prachId, uint8_t subcarrierOffset, uint32_t ranti);
   /**
+   * P6.4: move parked MAC resume maps to a peer eNB MAC (Retrieve UE Context proxy).
+   */
+  void TransferParkedResume (uint64_t resumeId, Ptr<LteEnbMac> dst);
+  /**
    * \brief Set the scheduler SAP provider
    * \param s a pointer SAP provider of the FF packet scheduler
    */
@@ -542,6 +546,7 @@ private:
   std::map<uint16_t, bool> m_rapIdCollisionMap; // Used when contention resolution is involved
   std::map<uint8_t, std::map<uint8_t, uint32_t>> m_receivedNprachPreambleCount;
   bool m_dropPreambleCollision;
+  bool m_nbCeLinkFromAccess = false; ///< NbCeLinkFromAccess attribute
   std::map<uint8_t, std::vector<NbIotRrcSap::DciN1>> m_DlDcis;
   NbIotRrcSap::SystemInformationBlockType2Nb m_sib2Nb;
   NbIotRrcSap::NprachParametersNb m_ce0Parameter;
@@ -575,6 +580,45 @@ private:
   /// Set when DoReceivePhyPdu got UL data for the outstanding N0 grant.
   std::map<uint16_t, bool> m_nbUlHarqGotPdu;
   static const uint8_t m_nbUlHarqMaxRetx = 3;
+  /**
+   * DTX detection for a scheduled NPUSCH (N0): no PDU and no CRC feedback by the end of
+   * the grant means the UE missed the DCI; treat it as a NACK so the grant is re-issued.
+   * @param rnti the RNTI
+   * @param seq grant sequence number at scheduling time
+   */
+  void CheckUlDtxNb (uint16_t rnti, uint32_t seq);
+  /**
+   * DTX detection for a scheduled NPDSCH (N1): no HARQ-ACK/NACK by the end of the
+   * HARQ-ACK resource means the UE missed the DCI (or the feedback was lost); retransmit.
+   * @param rnti the RNTI
+   * @param seq grant sequence number at scheduling time
+   */
+  void CheckDlDtxNb (uint16_t rnti, uint32_t seq);
+  /**
+   * Schedule a DL HARQ retransmission of the stored MAC PDU.
+   * @param rnti the RNTI
+   */
+  void TriggerDlHarqRetxNb (uint16_t rnti);
+  /**
+   * Record whether the RRC has suspended the UE (see LteEnbCmacSapProvider::SetUeSuspendedNb).
+   * @param rnti the RNTI
+   * @param suspended true when suspended
+   */
+  void DoSetUeSuspendedNb (uint16_t rnti, bool suspended);
+  /**
+   * Store the size of an expected Msg5 (see LteEnbCmacSapProvider::SetExpectedMsg5Nb).
+   * @param rnti the RNTI
+   * @param bytes expected Msg5 size in bytes
+   */
+  void DoSetExpectedMsg5Nb (uint16_t rnti, uint32_t bytes);
+  std::map<uint16_t, bool> m_nbUeSuspended; ///< RRC context suspended (no DTX handling)
+  std::map<uint16_t, uint32_t> m_nbUlGrantSeq;   ///< N0 grant counter per RNTI
+  std::map<uint16_t, uint32_t> m_nbUlFbSeq;      ///< last N0 grant that got CRC feedback
+  std::map<uint16_t, bool> m_nbUlDtxRegrant;     ///< next N0 is a DTX re-grant
+  std::map<uint16_t, uint32_t> m_nbDlGrantSeq;   ///< N1 grant counter per RNTI
+  std::map<uint16_t, uint32_t> m_nbDlFbSeq;      ///< last N1 grant that got HARQ feedback
+  std::map<uint16_t, uint8_t> m_nbDlDtxRetxCount; ///< consecutive DL DTX retransmissions
+  static const uint8_t m_nbDlDtxMaxRetx = 4;     ///< max DL retransmissions on DTX
   std::map<uint16_t, EventId> m_noDataIndicators;
   bool m_edt;
   bool m_mac_logging;

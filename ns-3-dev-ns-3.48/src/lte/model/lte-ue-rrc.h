@@ -791,6 +791,11 @@ private:
   void ReleasePurConfig (const char* reason);
   uint64_t MsUntilNextPurOccasion () const;
   NbiotEnergyModel::PowerState GetSuspendEnergyState () const;
+  /// TS 24.301: T3324 eDRX (if enabled), then PSM. Restart timers on re-entry.
+  void EnterIdleSuspend ();
+  bool m_logEnergyTimeline{false}; ///< write EnergyTimeline.csv
+  /// Release the C-RNTI (RRC and PHY) when entering a suspended state.
+  void ReleaseCellRntiOnSuspend (State oldState);
   bool IsPurTimingAndRsrpValid () const;
   void FallBackToResumeFromSuspend (const char* reason);
   uint16_t GetEdtTbsBitsForSizeCheck () const;
@@ -1437,6 +1442,12 @@ private:
   bool m_enablePur;
   bool m_enableRai;
   bool m_purInProgress;
+  bool m_cdrxDataSinceArm = false; ///< NPUSCH/NPDSCH activity since cDRX inactivity was armed
+  uint32_t m_ueNodeContext = Simulator::NO_CONTEXT; ///< UE node context (for DL NAS via RRC)
+  uint16_t m_purConfigCellId = 0; ///< cell that provided the current PUR configuration
+  Time m_mibWakeStart; ///< start of the post-PSM MIB-NB reacquisition dwell
+  /// End the billed post-PSM MIB-NB dwell if no other energy event has superseded it.
+  void EndMibAcquireDwell ();
   NbIotRrcSap::PurConfigNb m_purConfig;
   EventId m_purResponseWindow;
   EventId m_purOccasionEvent;

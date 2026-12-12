@@ -853,12 +853,20 @@ LteSpectrumPhy::StartRxData (Ptr<LteSpectrumSignalParametersDataFrame> params)
               else
                 {
                   NS_ASSERT (m_state == RX_DATA);
-                  // sanity check: if there are multiple RX events, they
-                  // should occur at the same time and have the same
-                  // duration, otherwise the interference calculation
-                  // won't be correct
-                  NS_ASSERT ((m_firstRxStart == Simulator::Now ()) 
-                  && (m_firstRxDuration == params->duration));
+                  // Simultaneous RX must share start/duration for correct
+                  // interference math. NB-IoT CE repetitions + sparse PHY
+                  // wakeups can produce misaligned overlaps — drop them as
+                  // collisions instead of aborting the simulation.
+                  if (!((m_firstRxStart == Simulator::Now ())
+                        && (m_firstRxDuration == params->duration)))
+                    {
+                      NS_LOG_WARN (this << " dropping misaligned overlapping RX"
+                                   << " firstStart=" << m_firstRxStart.GetSeconds ()
+                                   << " firstDur=" << m_firstRxDuration.GetSeconds ()
+                                   << " now=" << Simulator::Now ().GetSeconds ()
+                                   << " dur=" << params->duration.GetSeconds ());
+                      break;
+                    }
                 }
               
               ChangeState (RX_DATA);
@@ -1110,12 +1118,13 @@ LteSpectrumPhy::StartRxUlSrs (Ptr<LteSpectrumSignalParametersUlSrsFrame> lteUlSr
               }
             else if (m_state == RX_UL_SRS)
               {
-                // sanity check: if there are multiple RX events, they
-                // should occur at the same time and have the same
-                // duration, otherwise the interference calculation
-                // won't be correct
-                NS_ASSERT ((m_firstRxStart == Simulator::Now ()) 
-                           && (m_firstRxDuration == lteUlSrsRxParams->duration));
+                // Same as data path: drop misaligned overlaps (NB-IoT / sparse).
+                if (!((m_firstRxStart == Simulator::Now ())
+                      && (m_firstRxDuration == lteUlSrsRxParams->duration)))
+                  {
+                    NS_LOG_WARN (this << " dropping misaligned overlapping UL SRS RX");
+                    break;
+                  }
               }            
             ChangeState (RX_UL_SRS);
             if(m_interferenceEnabled){
@@ -1162,7 +1171,7 @@ LteSpectrumPhy::AddExpectedTb (uint16_t  rnti, uint8_t ndi, uint16_t size, uint8
       m_expectedTbs.erase (it);
     }
   // insert new entry
-  tbInfo_t tbInfo = {ndi, size, mcs, map, harqId, rv, 0.0, downlink, false, false};
+  tbInfo_t tbInfo = {ndi, size, mcs, map, harqId, rv, 0.0, downlink, false, false, Simulator::Now ()};
   m_expectedTbs.insert (std::pair<TbId_t, tbInfo_t> (tbId,tbInfo));
 }
 
@@ -1203,6 +1212,28 @@ LteSpectrumPhy::EndRxData ()
   }
   NS_LOG_DEBUG (this << " No. of burts " << m_rxPacketBurstList.size ());
   NS_LOG_DEBUG (this << " Expected TBs " << m_expectedTbs.size ());
+
+  // NB-IoT: an expected TB is registered when its DCI is dequeued, but the NPUSCH/NPDSCH
+  // only starts k0 ms later. Another reception (e.g. an ACK-only NPUSCH F2) can end in
+  // between. Only the TBs that are actually carried in this reception are evaluated and
+  // consumed here; the others stay registered for their own reception.
+  std::set<TbId_t> receivedTbs;
+  for (std::list<Ptr<PacketBurst> >::const_iterator i = m_rxPacketBurstList.begin ();
+       i != m_rxPacketBurstList.end (); ++i)
+    {
+      for (std::list<Ptr<Packet> >::const_iterator j = (*i)->Begin (); j != (*i)->End (); ++j)
+        {
+          LteRadioBearerTag tag;
+          if ((*j)->PeekPacketTag (tag))
+            {
+              TbId_t id;
+              id.m_rnti = tag.GetRnti ();
+              id.m_layer = tag.GetLayer ();
+              receivedTbs.insert (id);
+            }
+        }
+    }
+
   expectedTbs_t::iterator itTb = m_expectedTbs.begin ();
   
   // apply transmission mode gain
@@ -1217,6 +1248,12 @@ LteSpectrumPhy::EndRxData ()
   
   while (itTb!=m_expectedTbs.end ())
     {
+      if (receivedTbs.find ((*itTb).first) == receivedTbs.end ())
+        {
+          // not carried in this reception: keep it for its own NPUSCH/NPDSCH
+          itTb++;
+          continue;
+        }
       if ((m_dataErrorModelEnabled)&&(m_rxPacketBurstList.size ()>0)) // avoid to check for errors when there is no actual data transmitted
         {
           // retrieve HARQ info
@@ -1342,7 +1379,10 @@ LteSpectrumPhy::EndRxData ()
                           {
                             harqUlInfo.m_receptionStatus = UlInfoListElement_s::NotOk;
                             NS_LOG_DEBUG (this << " RNTI " << tbId.m_rnti << " send UL-HARQ-NACK");
-                            m_harqPhyModule->UpdateUlHarqProcessStatus (tbId.m_rnti, (*itTb).second.mi, (*itTb).second.size, (*itTb).second.size / EffectiveCodingRate [(*itTb).second.mcs]);
+                            // NB-IoT grants carry an NB MCS/ITBS that can exceed the 29-entry LTE table;
+                            // the NB BLER model only uses the number of stored HARQ attempts.
+                            const uint8_t ecrIdx = std::min<uint8_t> ((*itTb).second.mcs, 28);
+                            m_harqPhyModule->UpdateUlHarqProcessStatus (tbId.m_rnti, (*itTb).second.mi, (*itTb).second.size, (*itTb).second.size / EffectiveCodingRate [ecrIdx]);
                           }
                         else
                           {
@@ -1368,7 +1408,7 @@ LteSpectrumPhy::EndRxData ()
                               {
                                 harqDlInfo.m_harqStatus.at (tbId.m_layer) = DlInfoListElement_s::NACK;
                                 NS_LOG_DEBUG (this << " RNTI " << tbId.m_rnti << " harqId " << (uint16_t)(*itTb).second.harqProcessId << " layer " <<(uint16_t)tbId.m_layer << " send DL-HARQ-NACK");
-                                m_harqPhyModule->UpdateDlHarqProcessStatus ((*itTb).second.harqProcessId, tbId.m_layer, (*itTb).second.mi, (*itTb).second.size, (*itTb).second.size / EffectiveCodingRate [(*itTb).second.mcs]);
+                                m_harqPhyModule->UpdateDlHarqProcessStatus ((*itTb).second.harqProcessId, tbId.m_layer, (*itTb).second.mi, (*itTb).second.size, (*itTb).second.size / EffectiveCodingRate [std::min<uint8_t> ((*itTb).second.mcs, 28)]);
                               }
                             else
                               {
@@ -1385,7 +1425,7 @@ LteSpectrumPhy::EndRxData ()
                             {
                               (*itHarq).second.m_harqStatus.at (tbId.m_layer) = DlInfoListElement_s::NACK;
                               NS_LOG_DEBUG (this << " RNTI " << tbId.m_rnti << " harqId " << (uint16_t)(*itTb).second.harqProcessId << " layer " <<(uint16_t)tbId.m_layer << " size " << (*itHarq).second.m_harqStatus.size () << " send DL-HARQ-NACK");
-                              m_harqPhyModule->UpdateDlHarqProcessStatus ((*itTb).second.harqProcessId, tbId.m_layer, (*itTb).second.mi, (*itTb).second.size, (*itTb).second.size / EffectiveCodingRate [(*itTb).second.mcs]);
+                              m_harqPhyModule->UpdateDlHarqProcessStatus ((*itTb).second.harqProcessId, tbId.m_layer, (*itTb).second.mi, (*itTb).second.size, (*itTb).second.size / EffectiveCodingRate [std::min<uint8_t> ((*itTb).second.mcs, 28)]);
                             }
                           else
                             {
@@ -1431,7 +1471,21 @@ LteSpectrumPhy::EndRxData ()
   ChangeState (IDLE);
   m_rxPacketBurstList.clear ();
   m_rxControlMessageList.clear ();
-  m_expectedTbs.clear ();
+  // Consume the TBs received in this burst; age out entries whose data never arrived
+  // (lost DCI, cancelled grant) so a stale entry cannot match a much later packet.
+  const Time maxPending = MilliSeconds (2000);
+  for (expectedTbs_t::iterator it = m_expectedTbs.begin (); it != m_expectedTbs.end ();)
+    {
+      if (receivedTbs.find (it->first) != receivedTbs.end ()
+          || Simulator::Now () - it->second.registeredAt > maxPending)
+        {
+          it = m_expectedTbs.erase (it);
+        }
+      else
+        {
+          ++it;
+        }
+    }
 }
 
 
